@@ -20,7 +20,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[a-z0-9]+$')]
     [string]$ProjectRef,
-    [string]$DbHost = 'aws-1-us-east-1.pooler.supabase.com',
+    [string]$DbHost = 'aws-0-us-east-2.pooler.supabase.com',
     [int]$Port = 5432,
     [string]$Database = 'postgres',
     [string]$CaCertificate = (Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'),

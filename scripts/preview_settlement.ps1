@@ -22,7 +22,7 @@ param(
     [string]$ProjectRef,
     [ValidatePattern('^\d{4}-\d{2}-\d{2}$')]
     [string]$Since = '2026-12-02',
-    [string]$DbHost = 'aws-1-us-east-1.pooler.supabase.com',
+    [string]$DbHost = 'aws-0-us-east-2.pooler.supabase.com',
     [int]$Port = 5432,
     [string]$Database = 'postgres',
     [string]$CaCertificate = (Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'),

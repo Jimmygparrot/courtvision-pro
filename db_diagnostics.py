@@ -256,10 +256,16 @@ def _report(steps, facts):
     steps = steps + [_step(name, "skipped", "not reached")
                      for name in STAGE_ORDER if name not in done]
     steps.sort(key=lambda s: STAGE_ORDER.index(s["name"]))
+    # A config failure never reached the network, so its own message is the
+    # accurate hint; the category hints describe network-stage failures.
+    hint = ""
+    if failed:
+        hint = failed["detail"] if failed["name"] == "config" else db.CATEGORY_HINTS.get(
+            category, "")
     return {
         "ok": failed is None,
         "category": category,
-        "hint": db.CATEGORY_HINTS.get(category, "") if category else "",
+        "hint": hint,
         "facts": facts,
         "steps": steps,
     }

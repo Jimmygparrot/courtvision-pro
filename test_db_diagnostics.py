@@ -18,7 +18,8 @@ from scripts import diagnose_db_connection as cli
 
 PASSWORD = "Sup3r-S3cret-pw!9"
 PROJECT_REF = "abcdefghijklmnop"
-POOLER = "aws-1-us-east-1.pooler.supabase.com"
+POOLER = "aws-0-us-east-2.pooler.supabase.com"
+REF20 = "abcdefghijklmnopqrst"  # same shape as a real 20-character project reference
 
 
 def one_certificate():
@@ -192,6 +193,80 @@ def healthy(monkeypatch):
     monkeypatch.setattr(dd, "_tls_handshake", lambda sock, host, cafile: None)
     monkeypatch.setattr(db, "connect", lambda settings: FakeConnection(record))
     return record
+
+
+def test_the_pooler_username_hint_points_at_the_host_first_and_the_format_second():
+    hint = db.CATEGORY_HINTS["username"]
+
+    assert "pooler host is wrong" in hint and "aws-0 or aws-1" in hint
+    assert "courtvision_app.<project-ref>" in hint
+
+
+# --- rejected user values: what is wrong, never the value -------------------------
+
+@pytest.mark.parametrize("user,phrase", [
+    (f"postgres.{REF20}", "role part is 'postgres'"),
+    (f"service_role.{REF20}", "role part is 'service_role'"),
+    (f"{REF20}.courtvision_app", "starts with what looks like a project reference"),
+    (f'"courtvision_app.{REF20}"', "quotes, spaces or line breaks"),
+    (f"courtvision_app.{REF20}\n", None),  # whitespace is stripped by settings
+    (f"somebody.{REF20}", "role part is not courtvision_app"),
+])
+def test_a_wrong_user_is_explained_without_echoing_it(cert_file, user, phrase):
+    env = env_for(cert_file, COURTVISION_DB_USER=user)
+    if phrase is None:
+        assert db.load_settings(env, secrets={}).user == f"courtvision_app.{REF20}"
+        return
+    with pytest.raises(db.HistoryUnavailable) as info:
+        db.load_settings(env, secrets={})
+
+    message = str(info.value)
+    assert info.value.category == "username"
+    assert "restricted 'courtvision_app' role" in message and phrase in message
+    assert REF20 not in message and PASSWORD not in message
+
+
+def test_the_restricted_role_rule_is_unchanged(cert_file):
+    for user in ("postgres", f"postgres.{REF20}", "authenticator", "courtvision_app_admin"):
+        with pytest.raises(db.HistoryUnavailable, match="restricted"):
+            db.load_settings(env_for(cert_file, COURTVISION_DB_USER=user), secrets={})
+    for user in ("courtvision_app", f"courtvision_app.{REF20}"):
+        assert db.load_settings(env_for(cert_file, COURTVISION_DB_USER=user),
+                                secrets={}).user == user
+
+
+def test_a_rejected_user_is_reported_at_the_config_stage_with_its_own_hint(
+        healthy, monkeypatch, cert_file):
+    def forbidden(host, port):
+        raise AssertionError("a rejected user must stop before any network use")
+
+    monkeypatch.setattr(dd, "_resolve", forbidden)
+    report = dd.diagnose(env_for(cert_file, COURTVISION_DB_USER=f"postgres.{REF20}"))
+    text = dd.render(report)
+
+    assert report["category"] == "username"
+    assert report["steps"][0]["name"] == "config" and report["steps"][0]["status"] == "failed"
+    assert "role part is 'postgres'" in report["hint"]
+    assert "pooler host is wrong" not in report["hint"]  # it never reached the pooler
+    assert REF20 not in text + json.dumps(report) and PASSWORD not in text
+
+
+def test_a_pooler_rejection_after_tls_gets_the_host_hint(healthy, monkeypatch, cert_file):
+    monkeypatch.setattr(db, "connect", lambda s: (_ for _ in ()).throw(
+        db._unavailable("username")))
+    report = dd.diagnose(env_for(cert_file))
+
+    assert report["category"] == "username"
+    assert "pooler host is wrong" in report["hint"]
+
+
+@pytest.mark.parametrize("script", ["test_db_connection.ps1", "preview_settlement.ps1"])
+def test_scripts_default_to_the_projects_pooler_and_keep_the_restricted_role(script):
+    code = (Path(__file__).parent / "scripts" / script).read_text(encoding="utf-8")
+
+    assert "$DbHost = 'aws-0-us-east-2.pooler.supabase.com'" in code
+    assert "aws-1-us-east-1" not in code
+    assert 'COURTVISION_DB_USER = "courtvision_app.$ProjectRef"' in code
 
 
 def test_a_healthy_connection_passes_every_stage_and_stays_read_only(healthy, cert_file):

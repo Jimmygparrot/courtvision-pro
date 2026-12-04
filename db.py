@@ -17,6 +17,7 @@ Environment variable (or ``[postgres]`` secret key):
 import hashlib
 import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -66,7 +67,10 @@ CATEGORY_HINTS = {
                         "trusted by the configured CA certificate, or its name "
                         "does not match the host. Verification stays on; use "
                         "the matching Supabase CA and the exact pooler host.",
-    "username": "The pooler did not recognise the user. On the pooler it must "
+    "username": "The pooler did not recognise this user/project on this host. "
+                "Most often the pooler host is wrong: pooler hosts differ by "
+                "region and prefix (aws-0 or aws-1), so copy the exact Session "
+                "pooler host from Supabase (Connect). Otherwise the user must "
                 "look like courtvision_app.<project-ref>.",
     "authentication": "The database rejected the credentials. Check the "
                       "courtvision_app password.",
@@ -129,6 +133,30 @@ def _unavailable(category):
     )
 
 
+# Role names that are safe to echo back when one is pasted by mistake.
+KNOWN_OTHER_ROLES = ("postgres", "supabase_admin", "service_role", "anon",
+                     "authenticated", "authenticator", "pgbouncer")
+PROJECT_REF_SHAPE = re.compile(r"^[a-z0-9]{20}$")
+
+
+def describe_user_problem(user):
+    """Say what is wrong with a rejected user value without echoing it.
+
+    Only fixed phrases and well-known Supabase role names are returned; the
+    value itself (which may contain a project reference) never is.
+    """
+    if re.search(r"""[\s"'`]""", user):
+        return "the value contains quotes, spaces or line breaks; paste it plain"
+    role = user.partition(".")[0].lower()
+    if role in KNOWN_OTHER_ROLES:
+        return (f"the role part is '{role}'; use {APP_ROLE}.<project-ref> "
+                f"instead")
+    if PROJECT_REF_SHAPE.match(role):
+        return ("it starts with what looks like a project reference; the role "
+                f"must come first: {APP_ROLE}.<project-ref>")
+    return f"the role part is not {APP_ROLE}"
+
+
 @dataclass(frozen=True)
 class DbSettings:
     host: str
@@ -184,7 +212,8 @@ def load_settings(environ=None, secrets=None):
     if user != APP_ROLE and not user.startswith(APP_ROLE + "."):
         raise HistoryUnavailable(
             f"Refusing to connect: the database user must be the restricted "
-            f"'{APP_ROLE}' role.", category="username"
+            f"'{APP_ROLE}' role ({describe_user_problem(user)}).",
+            category="username",
         )
 
     try:
