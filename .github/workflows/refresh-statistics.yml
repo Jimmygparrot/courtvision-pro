@@ -1,7 +1,12 @@
 name: Refresh NBA statistics
 
-# Refreshes the team results and player game logs the Streamlit app reads, and
-# commits them to TARGET_BRANCH (which Streamlit Cloud deploys).
+# Refreshes everything the Streamlit app reads from the repository, and
+# commits it to TARGET_BRANCH (the branch Streamlit Cloud deploys, confirmed
+# as integration/postgres-on-live):
+#   * team results: the snapshot extended with ESPN finals matched game by game
+#     to the saved schedule (a game the NBA moved is still recorded);
+#   * the saved schedule: tipoffs corrected for rescheduled games;
+#   * player game logs: the validated sportsdataverse updater.
 #
 # Scheduled workflows only run from the default branch. While this file exists
 # only on TARGET_BRANCH the cron entries below stay inert; a push that changes
@@ -10,14 +15,15 @@ name: Refresh NBA statistics
 # placed on main, the schedule applies updates to TARGET_BRANCH only.
 #
 # GitHub starts scheduled runs late (often by hours), so there is deliberately
-# no "only at hour N" guard. Several runs are scheduled between about 7 and 11
-# AM Eastern (07 minutes past 12:00-15:00 UTC covers both daylight and standard
-# time). Each run is idempotent: when nothing is missing it changes nothing and
+# no "only at hour N" guard. Runs are spread across the day (every four hours)
+# and each one is idempotent: when nothing is missing it changes nothing and
 # creates no commit, and a failed or incomplete run is simply retried by the
-# next one.
+# next one. This single workflow replaces the older player-cache workflow
+# (which targeted the test branch behind an exact-hour check) and the team
+# results workflow (which relied on stats.nba.com and timed out daily).
 on:
   schedule:
-    - cron: "7 12-15 * * *"
+    - cron: "11 */4 * * *"
   workflow_dispatch:
     inputs:
       apply:
@@ -76,7 +82,7 @@ jobs:
         run: python -m pip install pandas==2.3.3 requests nba_api==1.12.0 pytest
 
       - name: Run tests
-        run: python -m pytest test_player_cache_updater.py test_espn_results.py test_refresh_statistics.py -q -p no:cacheprovider
+        run: python -m pytest test_player_cache_updater.py test_espn_results.py test_espn_schedule_mismatch.py test_schedule_refresh.py test_refresh_statistics.py -q -p no:cacheprovider
 
       - name: Refresh statistics
         id: refresh
@@ -122,7 +128,7 @@ jobs:
         shell: bash
         run: |
           test "$(git branch --show-current)" = "$TARGET_BRANCH"
-          git add -- data/historical/nba_games_2026-27.csv data/refresh_status.json 'data/nba_cache/2026-27/*.csv'
+          git add -- data/historical/nba_games_2026-27.csv data/nba_schedule_2026-27.csv data/refresh_status.json 'data/nba_cache/2026-27/*.csv'
           git status --porcelain=v1 --untracked-files=all | python scripts/refresh_statistics.py --check-staged
           if git diff --cached --quiet; then
             echo "No statistics changed; nothing to commit."

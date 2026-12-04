@@ -47,6 +47,19 @@ def button(at, label):
     return next(item for item in at.button if item.label == label)
 
 
+FRESHNESS_METRICS = {
+    'Player statistics through',
+    'Game results through',
+    'Results confirmed through',
+    'Pending predictions',
+}
+
+
+def stat_metrics(at):
+    """Player-stat metrics; the data-freshness dashboard's are excluded."""
+    return [m for m in at.metric if m.label not in FRESHNESS_METRICS]
+
+
 def game_logs():
     return pd.DataFrame({
         'Game_ID': [str(100 + i) for i in range(20)],
@@ -90,7 +103,7 @@ def test_startup_renders_controls_without_external_requests():
     assert button(at, 'Load Player Statistics')
     assert button(at, 'Load / Refresh Live Odds')
     assert any(item.label == 'Save Odds' for item in at.button)
-    assert at.metric[0].value == '—'
+    assert stat_metrics(at)[0].value == '—'
     for table in at.dataframe:
         pa.Table.from_pandas(table.value)
 
@@ -163,7 +176,7 @@ def test_game_winners_view_renders_predictions_and_pdf(monkeypatch):
     monkeypatch.setattr(
         nba_predictions,
         'save_prediction_snapshots',
-        lambda rows: 0,
+        lambda rows, **_kwargs: 0,
     )
     monkeypatch.setattr(
         nba_predictions,
@@ -314,7 +327,7 @@ def test_statistics_failure_can_retry_and_widgets_do_not_reload(monkeypatch):
     button(at, 'Load Player Statistics').click().run()
     assert not at.exception
     assert len(calls) == 3
-    assert at.metric[0].value != '—'
+    assert stat_metrics(at)[0].value != '—'
     recent_games = next(
         table.value for table in at.dataframe
         if 'GAME_DATE' in table.value.columns
@@ -337,7 +350,7 @@ def test_odds_load_without_stats_and_mixed_tables_serialize(monkeypatch):
     assert not at.exception
     assert len(calls) == 2
     assert at.session_state['cv_live_results'][0]['Sportsbook'] == 'DraftKings'
-    assert at.metric[0].value == '—'
+    assert stat_metrics(at)[0].value == '—'
     assert any('vs.' in item.value for item in at.markdown)
     for table in at.dataframe:
         pa.Table.from_pandas(table.value)
@@ -418,11 +431,11 @@ def test_empty_current_season_uses_previous_season(monkeypatch):
     button(at, 'Load Player Statistics').click().run()
     assert not at.exception
     assert calls == ['2026-27', '2025-26']
-    assert at.metric[0].value != '—'
+    assert stat_metrics(at)[0].value != '—'
     player_box = at.selectbox(key='cv_player_select')
     player_box.select(player_box.options[1]).run()
     assert not at.exception
-    assert at.metric[0].value == '—'
+    assert stat_metrics(at)[0].value == '—'
     assert at.session_state['cv_live_results'] == []
     assert calls == ['2026-27', '2025-26']
 

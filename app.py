@@ -99,6 +99,43 @@ render_todays_schedule()
 
 st.divider()
 
+from pathlib import Path
+
+import freshness
+
+APP_ROOT = Path(__file__).resolve().parent
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def cached_player_latest():
+    return freshness.latest_player_game_date(
+        APP_ROOT / freshness.PLAYER_CACHE_DIR
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_pending_predictions():
+    """Unresolved predictions (read-only), or None if the database is down."""
+    try:
+        import db
+
+        return db.read_pending(settleable_only=False)
+    except Exception:
+        logger.warning("Pending predictions could not be read.")
+        return None
+
+
+def show_freshness(results_attrs=None):
+    report = freshness.build_report(
+        APP_ROOT,
+        datetime.now(freshness.EASTERN).date(),
+        results_attrs=results_attrs,
+        pending_rows=cached_pending_predictions(),
+        player_latest=cached_player_latest(),
+    )
+    freshness.render_freshness(report)
+
+
 dashboard_view = st.segmented_control(
     "Analytics",
     ["Player props", "Game winners", "Prediction history"],
@@ -148,6 +185,8 @@ if dashboard_view in {"Game winners", "Prediction history"}:
                 "the prior-season baseline where available "
                 f"({type(error).__name__}).",
             )
+
+    show_freshness(cached_team_game_logs()[0].attrs)
 
     if dashboard_view == "Game winners":
         tomorrow = today + timedelta(days=1)
@@ -220,7 +259,10 @@ if dashboard_view in {"Game winners", "Prediction history"}:
         )
         if is_today:
             try:
-                save_prediction_snapshots(fresh_predictions)
+                save_prediction_snapshots(
+                    fresh_predictions,
+                    exclude_game_ids=extract_completed_results(current_results),
+                )
                 history = read_prediction_history()
             except HistoryUnavailable as error:
                 st.error(
@@ -544,6 +586,8 @@ if dashboard_view in {"Game winners", "Prediction history"}:
         "original prediction or its pregame inputs."
     )
     st.stop()
+
+show_freshness()
 
 # Sidebar controls
 st.sidebar.header("Player Analysis")

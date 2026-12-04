@@ -182,7 +182,7 @@ def _day_fixtures(monkeypatch, games_by_date, results=None):
         requested.append(requested_date)
         return games_by_date.get(requested_date, pd.DataFrame()), "test schedule", None
 
-    def save(predictions):
+    def save(predictions, **_kwargs):
         saved.append(predictions)
         return 0
 
