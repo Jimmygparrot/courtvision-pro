@@ -37,7 +37,96 @@ DUPLICATE_MESSAGE = "duplicate game across predictions and predictions_recovered
 
 
 class HistoryUnavailable(RuntimeError):
-    """The PostgreSQL prediction history cannot be used right now."""
+    """The PostgreSQL prediction history cannot be used right now.
+
+    ``category`` (when known) names the kind of failure; see CATEGORY_HINTS.
+    """
+
+    def __init__(self, message="", category=None):
+        super().__init__(message)
+        self.category = category
+
+
+# Fixed, secret-free explanations. Raw driver messages are never surfaced
+# because they can contain addresses and, in some setups, other connection data.
+CATEGORY_HINTS = {
+    "configuration": "A required database setting is missing or invalid.",
+    "dns": "The host name could not be resolved. Check the host setting for "
+           "typos, quotes or stray characters.",
+    "network": "The host resolved but could not be reached (refused, "
+               "unreachable or blocked). GitHub-hosted runners have no IPv6, so "
+               "use the IPv4 pooler host (*.pooler.supabase.com), not a direct "
+               "db.<project-ref>.supabase.co host.",
+    "timeout": "The connection attempt timed out. The host may be wrong, "
+               "blocked by a firewall, or overloaded.",
+    "ssl_certificate": "The CA certificate could not be read. The certificate "
+                       "setting must contain the complete PEM text with its "
+                       "original line breaks.",
+    "ssl_verification": "TLS was refused or the server certificate was not "
+                        "trusted by the configured CA certificate, or its name "
+                        "does not match the host. Verification stays on; use "
+                        "the matching Supabase CA and the exact pooler host.",
+    "username": "The pooler did not recognise the user. On the pooler it must "
+                "look like courtvision_app.<project-ref>.",
+    "authentication": "The database rejected the credentials. Check the "
+                      "courtvision_app password.",
+    "unknown": "The connection failed for a reason that could not be "
+               "classified safely.",
+}
+
+_CLASSIFIERS = (
+    ("ssl_certificate", ("could not read root certificate",
+                         "root certificate file", "pem lib", "bad base64",
+                         "no certificate or crl found")),
+    ("ssl_verification", ("certificate verify failed", "ssl error",
+                          "tlsv1 alert", "ssl routines", "server certificate",
+                          "does not support ssl", "ssl is not enabled",
+                          "certificate")),
+    ("username", ("tenant or user not found", "tenant/user", "no tenant identifier",
+                  "enoidentifier", "enotfound", "role")),
+    ("authentication", ("password authentication failed",
+                        "authentication failed", "scram", "no password supplied")),
+    ("dns", ("failed to resolve host", "could not translate host name",
+             "name or service not known", "temporary failure in name resolution",
+             "getaddrinfo", "nodename nor servname")),
+    ("timeout", ("timeout expired", "timed out", "timeout")),
+    ("network", ("connection refused", "network is unreachable",
+                 "no route to host", "could not connect", "is the server running",
+                 "pg_hba.conf", "ssl connection has been closed",
+                 "connection reset", "server closed the connection")),
+)
+
+
+def classify_connection_error(error):
+    """Return a category name for a psycopg connection error.
+
+    Only the category is used afterwards; the original text is discarded.
+    """
+    text = " ".join(str(error).lower().split())
+    state = getattr(error, "sqlstate", None) or getattr(
+        getattr(error, "diag", None), "sqlstate", None)
+    if isinstance(error, psycopg.errors.ConnectionTimeout):
+        return "timeout"
+    if state == "28P01":
+        return "authentication"
+    for category, needles in _CLASSIFIERS:
+        for needle in needles:
+            if needle not in text:
+                continue
+            # "role" alone is too generic: only a missing role counts.
+            if category == "username" and needle == "role" and (
+                    "does not exist" not in text):
+                continue
+            return category
+    return "unknown"
+
+
+def _unavailable(category):
+    return HistoryUnavailable(
+        f"Could not connect to the prediction history database "
+        f"[{category}]. {CATEGORY_HINTS[category]}",
+        category=category,
+    )
 
 
 @dataclass(frozen=True)
@@ -88,20 +177,22 @@ def load_settings(environ=None, secrets=None):
     if missing:
         raise HistoryUnavailable(
             "Prediction history database is not configured "
-            f"(missing: {', '.join(missing)})."
+            f"(missing: {', '.join(missing)}).", category="configuration"
         )
 
     user = get("user")
     if user != APP_ROLE and not user.startswith(APP_ROLE + "."):
         raise HistoryUnavailable(
             f"Refusing to connect: the database user must be the restricted "
-            f"'{APP_ROLE}' role."
+            f"'{APP_ROLE}' role.", category="username"
         )
 
     try:
         port = int(get("port") or 5432)
     except ValueError:
-        raise HistoryUnavailable("Database port must be a number.") from None
+        raise HistoryUnavailable(
+            "Database port must be a number.", category="configuration"
+        ) from None
 
     rootcert = get("sslrootcert")
     pem = get("sslrootcert_pem")
@@ -110,10 +201,13 @@ def load_settings(environ=None, secrets=None):
     if not rootcert:
         raise HistoryUnavailable(
             "A CA certificate is required for verify-full TLS "
-            "(set sslrootcert or sslrootcert_pem)."
+            "(set sslrootcert or sslrootcert_pem).", category="ssl_certificate"
         )
     if rootcert != "system" and not Path(rootcert).is_file():
-        raise HistoryUnavailable("The configured CA certificate file was not found.")
+        raise HistoryUnavailable(
+            "The configured CA certificate file was not found.",
+            category="ssl_certificate",
+        )
 
     return DbSettings(
         host=get("host"),
@@ -142,10 +236,10 @@ def connect(settings=None):
             row_factory=dict_row,
         )
     except psycopg.Error as error:
-        logger.warning("Database connection failed: %s", type(error).__name__)
-        raise HistoryUnavailable(
-            "Could not connect to the prediction history database."
-        ) from None
+        category = classify_connection_error(error)
+        logger.warning("Database connection failed: %s (%s)",
+                       type(error).__name__, category)
+        raise _unavailable(category) from None
 
 
 def _fail(error):
