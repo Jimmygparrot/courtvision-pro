@@ -1,16 +1,16 @@
 {
-  "complete": false,
+  "complete": true,
   "last_errors": [],
   "last_successful_update": {
-    "player_files_updated": 377,
-    "run_url": "https://github.com/Jimmygparrot/courtvision-pro/actions/runs/47348071824",
-    "schedule_games_corrected": 4,
-    "team_rows_added": 180,
-    "utc": "2026-12-04T13:52:55Z"
+    "player_files_updated": 273,
+    "run_url": "https://github.com/Jimmygparrot/courtvision-pro/actions/runs/47444976437",
+    "schedule_games_corrected": 0,
+    "team_rows_added": 0,
+    "utc": "2026-12-04T23:13:57Z"
   },
   "player_stats": {
     "source": "sportsdataverse player_game_logs",
-    "source_latest_game_date": "2026-12-01"
+    "source_latest_game_date": "2026-12-03"
   },
   "schedule": {
     "games_corrected": [
