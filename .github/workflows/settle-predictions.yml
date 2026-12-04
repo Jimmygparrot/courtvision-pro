@@ -34,6 +34,10 @@ on:
         description: "Only predictions with a game date on or after YYYY-MM-DD (optional)"
         type: string
         default: ""
+      diagnose:
+        description: "Also run the read-only database connection diagnosis"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -90,7 +94,7 @@ jobs:
         run: python -m pip install pandas==2.3.3 requests nba_api==1.12.0 "psycopg[binary]==3.3.9" pytest
 
       - name: Run tests
-        run: python -m pytest test_settle_predictions.py test_espn_results.py test_espn_schedule_mismatch.py -q -p no:cacheprovider
+        run: python -m pytest test_settle_predictions.py test_db_diagnostics.py test_espn_results.py test_espn_schedule_mismatch.py -q -p no:cacheprovider
 
       - name: Check database secrets are configured
         shell: bash
@@ -122,6 +126,7 @@ jobs:
           COURTVISION_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
           MODE: ${{ steps.mode.outputs.mode }}
           SINCE: ${{ steps.mode.outputs.since }}
+          DIAGNOSE: ${{ inputs.diagnose }}
         run: |
           args=(--json "$RUNNER_TEMP/settlement.json")
           if [ "$MODE" = "apply" ]; then
@@ -133,6 +138,11 @@ jobs:
           set +e
           python scripts/settle_predictions.py "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/settlement.txt"
           code=${PIPESTATUS[0]}
+          if [ "$code" = "1" ] || [ "$DIAGNOSE" = "true" ]; then
+            # Read-only: SELECTs in a read-only session, TLS verification on,
+            # no password, connection string or certificate text in the output.
+            python scripts/diagnose_db_connection.py 2>&1 | tee -a "$RUNNER_TEMP/settlement.txt"
+          fi
           set -e
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "Settlement exit code: $code (0 done, 1 error, 10 some predictions still lack a result)"

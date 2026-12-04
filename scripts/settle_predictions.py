@@ -155,7 +155,8 @@ def run(apply, since=None, now=None, today=None, load=None,
         "mode": "apply" if apply else "dry-run", "since": since,
         "results_through": None, "results_confirmed_through": None,
         "pending": 0, "settled": 0, "no_result": [], "too_early": [],
-        "mismatch": [], "stuck": 0, "error": None, "warning": None,
+        "mismatch": [], "stuck": 0, "error": None, "error_category": None,
+        "warning": None,
     }
     error = None
     try:
@@ -179,6 +180,7 @@ def run(apply, since=None, now=None, today=None, load=None,
         )
     except db.HistoryUnavailable as exc:
         error = f"Prediction database unavailable ({exc})"
+        outcome["error_category"] = exc.category
     except Exception as exc:  # results could not be loaded, etc.
         error = f"Settlement failed ({_safe(exc)})"
 

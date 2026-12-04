@@ -102,6 +102,18 @@ def test_settlement_writes_only_when_the_mode_is_apply():
     assert run.index("--apply") > run.index('if [ "$MODE" = "apply" ]')
 
 
+def test_connection_diagnosis_is_read_only_and_runs_on_failure_or_request():
+    workflow = load(SETTLE)
+    run = steps(workflow, "settle")["Settle predictions"]["run"]
+
+    assert "scripts/diagnose_db_connection.py" in run
+    assert '"$code" = "1"' in run and '"$DIAGNOSE" = "true"' in run
+    assert run.count("--apply") == 1  # diagnosis never adds a write flag
+    assert "diagnose" in workflow[True]["workflow_dispatch"]["inputs"]
+    assert "${{ inputs.diagnose }}" not in scripts(workflow, "settle")
+    assert "test_db_diagnostics.py" in scripts(workflow, "settle")
+
+
 def test_the_since_input_is_validated_before_use():
     decide = steps(load(SETTLE), "settle")["Decide mode"]["run"]
     assert "[0-9]{4}-[0-9]{2}-[0-9]{2}" in decide

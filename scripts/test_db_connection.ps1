@@ -11,6 +11,10 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\scripts\test_db_connection.ps1 -ProjectRef abcdefghijklmnop
+
+.EXAMPLE
+  Find out why a connection fails (config, dns, tcp, tls, login; read-only):
+  powershell -ExecutionPolicy Bypass -File .\scripts\test_db_connection.ps1 -ProjectRef abcdefghijklmnop -Diagnose
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -20,6 +24,7 @@ param(
     [int]$Port = 5432,
     [string]$Database = 'postgres',
     [string]$CaCertificate = (Join-Path $env:USERPROFILE 'Downloads\prod-ca-2021.crt'),
+    [switch]$Diagnose,
     [string]$Python
 )
 
@@ -44,7 +49,8 @@ try {
     $env:COURTVISION_DB_USER = "courtvision_app.$ProjectRef"
     $env:COURTVISION_DB_SSLROOTCERT = $CaCertificate
 
-    & $Python (Join-Path $repo 'scripts\check_db_connection.py')
+    $script = if ($Diagnose) { 'scripts\diagnose_db_connection.py' } else { 'scripts\check_db_connection.py' }
+    & $Python (Join-Path $repo $script)
     exit $LASTEXITCODE
 }
 finally {
