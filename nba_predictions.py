@@ -5,6 +5,7 @@ import math
 import os
 import sqlite3
 import tempfile
+import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -17,6 +18,22 @@ PREVIOUS_SEASON = "2025-26"
 NBA_TEAM_COUNT = 30
 # Cloud hosts are refused by stats.nba.com, so a long wait only slows the app.
 NBA_API_FALLBACK_TIMEOUT_SECONDS = 10
+# After a failure, skip the NBA API for a while instead of waiting for the
+# full timeout again on every refresh.
+NBA_API_COOLDOWN_SECONDS = 900
+_NBA_API_STATE = {"failed_at": None}
+
+
+def _nba_api_cooling_down():
+    failed_at = _NBA_API_STATE["failed_at"]
+    return (
+        failed_at is not None
+        and time.monotonic() - failed_at < NBA_API_COOLDOWN_SECONDS
+    )
+
+
+def reset_nba_api_cooldown():
+    _NBA_API_STATE["failed_at"] = None
 MODEL_VERSION = "pregame-win-rate-logistic-cross-season-v1"
 MODEL_COEFFICIENT = 4.1196
 MODEL_INTERCEPT = 0.1982
@@ -272,12 +289,18 @@ def _extend_snapshot_with_espn(snapshot_games, snapshot_latest_date):
     today = _today_eastern()
     try:
         scheduled = _read_saved_schedule(schedule_path)
-        new_rows, complete_through = espn_results.fetch_missing_team_results(
+        have_ids = set(snapshot_games["GAME_ID"].map(_normalize_game_id))
+        after_date = espn_results.scan_start(
+            scheduled, have_ids, snapshot_latest_date, today
+        )
+        outcome = espn_results.reconcile_results(
             scheduled,
-            snapshot_latest_date,
+            after_date,
             today,
             season_id="2" + CURRENT_SEASON[:4],
+            have_game_ids=have_ids,
         )
+        new_rows, complete_through = outcome.rows, outcome.complete_through
     except Exception as error:
         logger.warning(
             "ESPN results unavailable (%s: %s); falling back to the NBA API.",
@@ -285,6 +308,13 @@ def _extend_snapshot_with_espn(snapshot_games, snapshot_latest_date):
             error,
         )
         return None
+
+    if outcome.moved or outcome.unscheduled or outcome.rejected:
+        logger.warning(
+            "ESPN results differ from the saved schedule: moved=%s "
+            "unscheduled=%s rejected=%s",
+            outcome.moved, outcome.unscheduled, outcome.rejected,
+        )
 
     games = snapshot_games
     if not new_rows.empty:
@@ -322,6 +352,7 @@ def _extend_snapshot_with_espn(snapshot_games, snapshot_latest_date):
         warning=warning,
     )
     games.attrs["complete_through"] = complete_through.isoformat()
+    games.attrs["results_discrepancies"] = outcome.summary()
     return games
 
 
@@ -388,6 +419,22 @@ def load_current_season_team_games():
         "valid_snapshot=%s",
         snapshot_games is not None,
     )
+    cooling_down = _nba_api_cooling_down()
+    if cooling_down and snapshot_games is not None:
+        latest_date = snapshot_latest_date.strftime("%b %d, %Y").replace(
+            " 0", " "
+        )
+        return _set_team_results_metadata(
+            snapshot_games,
+            source="saved current-season snapshot",
+            latest_game_date=snapshot_latest_date,
+            is_stale=True,
+            warning=(
+                "The NBA API recently timed out, so it is not being retried "
+                f"right now; using the saved snapshot through {latest_date}. "
+                "The snapshot may be outdated."
+            ),
+        )
     from nba_api.stats.endpoints import leaguegamelog
 
     try:
@@ -398,6 +445,7 @@ def load_current_season_team_games():
             timeout=NBA_API_FALLBACK_TIMEOUT_SECONDS,
         ).get_data_frames()[0]
         api_games, api_latest_date = _prepare_team_results(api_games)
+        _NBA_API_STATE["failed_at"] = None
         return _set_team_results_metadata(
             api_games,
             source="NBA API",
@@ -405,6 +453,7 @@ def load_current_season_team_games():
             is_stale=False,
         )
     except Exception as error:
+        _NBA_API_STATE["failed_at"] = time.monotonic()
         if snapshot_games is None:
             logger.error(
                 "NBA API refresh failed and no valid current-season snapshot "
@@ -608,6 +657,20 @@ def refresh_current_season_team_snapshot(snapshot_path=None):
         ["GAME_DATE", "GAME_ID", "TEAM_ID"],
         ascending=[False, False, True],
     ).reset_index(drop=True)
+    _write_team_snapshot(refreshed, snapshot_path)
+
+    logger.info(
+        "Updated current-season team snapshot: path=%s rows=%d latest=%s",
+        snapshot_path,
+        len(refreshed),
+        latest_game_date,
+    )
+    return latest_game_date
+
+
+def _write_team_snapshot(refreshed, snapshot_path):
+    """Atomically write validated team results to ``snapshot_path``."""
+    snapshot_path = Path(snapshot_path)
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
     try:
@@ -629,13 +692,89 @@ def refresh_current_season_team_snapshot(snapshot_path=None):
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
 
+
+def refresh_team_snapshot_from_espn(
+    snapshot_path=None, schedule_path=None, fetch=None
+):
+    """Extend the saved snapshot with schedule-matched ESPN finals.
+
+    Works from cloud hosts, unlike stats.nba.com. The existing validated
+    results are kept and only missing games are added, so a failure or an
+    invalid result never replaces the snapshot. Returns the latest game date.
+    """
+    import espn_results
+
+    if snapshot_path is None:
+        snapshot_path = (
+            ROOT / "data" / "historical"
+            / f"nba_games_{CURRENT_SEASON}.csv"
+        )
+    snapshot_path = Path(snapshot_path)
+    if schedule_path is None:
+        schedule_path = ROOT / "data" / f"nba_schedule_{CURRENT_SEASON}.csv"
+    schedule_path = Path(schedule_path)
+    if not schedule_path.exists():
+        raise FileNotFoundError(f"Saved schedule not found: {schedule_path}")
+
+    existing, existing_latest = _validate_complete_team_results(
+        pd.read_csv(snapshot_path)
+    )
+    scheduled = _read_saved_schedule(schedule_path)
+    have_ids = set(existing["GAME_ID"])
+    today = _today_eastern()
+    start = espn_results.scan_start(
+        scheduled, have_ids, existing_latest, today
+    )
+    outcome = espn_results.reconcile_results(
+        scheduled, start, today,
+        season_id="2" + CURRENT_SEASON[:4],
+        fetch=fetch, have_game_ids=have_ids,
+    )
+    if outcome.rows.empty:
+        return existing_latest
+
+    new_rows = outcome.rows.assign(
+        GAME_ID=outcome.rows["GAME_ID"].map(_normalize_game_id)
+    )
+    combined, latest_game_date = _validate_complete_team_results(
+        pd.concat([existing, new_rows], ignore_index=True)
+    )
+    if latest_game_date < existing_latest:
+        raise ValueError("ESPN results are older than the current snapshot.")
+    combined = combined.sort_values(
+        ["GAME_DATE", "GAME_ID", "TEAM_ID"], ascending=[False, False, True]
+    ).reset_index(drop=True)
+    _write_team_snapshot(combined, snapshot_path)
     logger.info(
-        "Updated current-season team snapshot: path=%s rows=%d latest=%s",
-        snapshot_path,
-        len(refreshed),
-        latest_game_date,
+        "Extended team snapshot from ESPN: path=%s rows=%d latest=%s",
+        snapshot_path, len(combined), latest_game_date,
     )
     return latest_game_date
+
+
+def refresh_team_snapshot_with_fallback(
+    snapshot_path=None, schedule_path=None
+):
+    """Refresh from the NBA API; if it times out or fails, use ESPN.
+
+    Raises the NBA API error only when the ESPN fallback cannot be used
+    either, so a refresh does not fail just because stats.nba.com is slow.
+    """
+    try:
+        return refresh_current_season_team_snapshot(snapshot_path)
+    except Exception as api_error:
+        logger.warning(
+            "NBA API refresh failed (%s: %s); trying ESPN.",
+            type(api_error).__name__, api_error,
+        )
+        try:
+            return refresh_team_snapshot_from_espn(snapshot_path, schedule_path)
+        except Exception as espn_error:
+            logger.error(
+                "ESPN fallback also failed (%s: %s).",
+                type(espn_error).__name__, espn_error,
+            )
+            raise api_error
 
 
 def _set_team_results_metadata(
@@ -852,8 +991,14 @@ def _connect(history_path):
     return connection
 
 
-def _pregame_rows(predictions):
-    """Rows eligible to be saved: scheduled, with a tipoff after creation."""
+def _pregame_rows(predictions, exclude_game_ids=frozenset()):
+    """Rows eligible to be saved: scheduled, with a tipoff after creation.
+
+    A game whose final result is already known is never eligible, whatever
+    the saved schedule says about it: its result may be in, because the
+    schedule was stale (a game moved earlier), but it is no longer "pregame".
+    """
+    excluded = {_normalize_game_id(game_id) for game_id in exclude_game_ids}
     for row in predictions.to_dict("records"):
         created = pd.to_datetime(row["created_at"], utc=True)
         tipoff = pd.to_datetime(row.get("tipoff_utc"), utc=True, errors="coerce")
@@ -861,15 +1006,24 @@ def _pregame_rows(predictions):
             continue
         if created >= tipoff:
             continue
+        if _normalize_game_id(row["game_id"]) in excluded:
+            logger.warning(
+                "Not saving a prediction for game %s: its result is "
+                "already known.", row["game_id"],
+            )
+            continue
         yield row
 
 
-def save_prediction_snapshots(predictions, history_path=None):
+def save_prediction_snapshots(
+    predictions, history_path=None, exclude_game_ids=frozenset()
+):
     """Save pregame predictions.
 
     With no ``history_path`` the shared PostgreSQL history is used and a
     failure raises ``db.HistoryUnavailable``. An explicit ``history_path``
-    selects a SQLite file (tests and migration tools only).
+    selects a SQLite file (tests and migration tools only). Games in
+    ``exclude_game_ids`` (those with a confirmed final result) are skipped.
     """
     if predictions is None or predictions.empty:
         return 0
@@ -887,12 +1041,12 @@ def save_prediction_snapshots(predictions, history_path=None):
                 float(row["win_probability"]),
                 row["created_at"], row["model_version"], row["rating_source"],
             )
-            for row in _pregame_rows(predictions)
+            for row in _pregame_rows(predictions, exclude_game_ids)
         ])
 
     saved = 0
     with _connect(history_path) as connection:
-        for row in _pregame_rows(predictions):
+        for row in _pregame_rows(predictions, exclude_game_ids):
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO predictions (

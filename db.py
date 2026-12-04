@@ -252,3 +252,37 @@ def read_accuracy():
     except psycopg.Error as error:
         _fail(error)
     return {k: _plain(v) for k, v in row.items()}
+
+
+PENDING_SETTLEABLE_SQL = """
+    SELECT game_id, game_date, tipoff_utc, home_team_id, home_team,
+           away_team_id, away_team
+    FROM public.predictions
+    WHERE actual_winner IS NULL
+      AND game_date >= COALESCE(%s::date, DATE '1900-01-01')
+    ORDER BY game_date, tipoff_utc
+"""
+
+PENDING_ALL_SQL = """
+    SELECT game_date, home_team, away_team
+    FROM public.prediction_history_all
+    WHERE actual_winner IS NULL
+      AND game_date >= COALESCE(%s::date, DATE '1900-01-01')
+    ORDER BY game_date
+"""
+
+
+def read_pending(since=None, settleable_only=True):
+    """Unresolved predictions, read-only; never changes any row.
+
+    ``settleable_only`` limits the list to rows a result can be recorded for
+    (public.predictions); otherwise recovered records are included too.
+    """
+    sql = PENDING_SETTLEABLE_SQL if settleable_only else PENDING_ALL_SQL
+    try:
+        with connect() as connection:
+            connection.read_only = True
+            rows = connection.execute(sql, (since,)).fetchall()
+    except psycopg.Error as error:
+        _fail(error)
+    return [{k: _plain(v) for k, v in row.items()} for row in rows]

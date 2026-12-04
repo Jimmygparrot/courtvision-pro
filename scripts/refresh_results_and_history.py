@@ -107,9 +107,11 @@ def backup_database(db_path, backup_dir):
 
 
 def refresh_with_retries(csv_path, sleep=time.sleep):
+    # NBA API first; if stats.nba.com times out, ESPN (matched to the saved
+    # schedule) takes over, and only then is a retry needed.
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            return nba.refresh_current_season_team_snapshot(csv_path)
+            return nba.refresh_team_snapshot_with_fallback(csv_path)
         except Exception as error:
             logger.warning(
                 "Refresh attempt %d/%d failed: %s: %s",

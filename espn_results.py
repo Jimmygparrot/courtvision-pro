@@ -1,14 +1,33 @@
 """Completed NBA team results from ESPN's public scoreboard.
 
 stats.nba.com and cdn.nba.com refuse requests from cloud hosts, so the saved
-current-season snapshot is extended with ESPN final scores instead. Every day
-is checked against the saved NBA schedule: a day is accepted only when each
-scheduled regular-season game is reported final exactly once, with a clear
-winner, and nothing unscheduled appears. Accepted days are contiguous, so a
-day that is still in progress (or is malformed) is left for the next refresh.
+current-season snapshot is extended with ESPN final scores instead.
+
+Matching is done game by game, never by whole day. An ESPN final is matched
+to a scheduled game by its home/away team pairing, one-to-one, within
+``MATCH_WINDOW_DAYS`` of the scheduled Eastern Time date. The ESPN start time
+(converted to Eastern Time) is the date the game was really played, so a game
+the NBA moved by a day is still recorded under its NBA game ID. That ID is how
+saved predictions are found and settled.
+
+What is still refused (and only for the game concerned, never for the day or
+the days after it):
+
+* a final whose score is tied or whose winner flag disagrees with the score;
+* a final that ESPN lists twice for the same pairing on one scoreboard;
+* a final that matches no scheduled game at all. It is quarantined and
+  reported as a discrepancy instead of being invented into the results.
+
+A scheduled game that is not final yet stays "unresolved". Unresolved games
+only limit ``complete_through`` (the last day whose games are all accounted
+for); they never stop other games from being recorded. A game that ESPN's
+scoreboard shows no trace of, once it is safely in the past, is "excused" as
+not played as scheduled and listed in the outcome.
 """
 import logging
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -19,8 +38,14 @@ logger = logging.getLogger(__name__)
 SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 REQUEST_TIMEOUT_SECONDS = 8
 MAX_DAYS = 45
+MATCH_WINDOW_DAYS = 3
+EXCUSE_GRACE_DAYS = 3
+GAP_LOOKBACK_DAYS = 14
+EXTRA_DAY_LIMIT = 14
 REGULAR_SEASON_PREFIX = "00226"
 FINAL_STATUS = "STATUS_FINAL"
+NOT_PLAYED_STATUSES = {"STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_CANCELLED"}
+EASTERN = ZoneInfo("America/New_York")
 ESPN_TEAM_ALIASES = {"LA Clippers": "Los Angeles Clippers"}
 
 RESULT_COLUMNS = [
@@ -31,6 +56,31 @@ RESULT_COLUMNS = [
 
 class EspnUnavailable(RuntimeError):
     """ESPN could not be reached or returned unusable data."""
+
+
+@dataclass
+class ReconcileOutcome:
+    """Everything learned from one reconciliation; all lists are JSON-safe."""
+
+    rows: pd.DataFrame
+    complete_through: date
+    moved: list = field(default_factory=list)
+    unscheduled: list = field(default_factory=list)
+    rejected: list = field(default_factory=list)
+    unresolved: list = field(default_factory=list)
+    excused: list = field(default_factory=list)
+    days_requested: list = field(default_factory=list)
+    days_failed: list = field(default_factory=list)
+
+    def summary(self):
+        return {
+            "moved": len(self.moved),
+            "unscheduled": len(self.unscheduled),
+            "rejected": len(self.rejected),
+            "unresolved": len(self.unresolved),
+            "excused": len(self.excused),
+            "days_failed": len(self.days_failed),
+        }
 
 
 def fetch_scoreboard(day):
@@ -56,34 +106,86 @@ def _normalize_game_id(value):
     return game_id.zfill(10) if game_id.isdigit() else game_id
 
 
-def _final_games(payload, team_by_name):
-    """Return {(home_id, away_id): game} for the final games in a payload."""
-    games = {}
-    for event in payload.get("events", []):
-        competition = event["competitions"][0]
-        if competition["status"]["type"]["name"] != FINAL_STATUS:
+def _et_date(value, fallback):
+    """Eastern Time date of an ISO timestamp; ``fallback`` if unreadable."""
+    stamp = pd.to_datetime(value, utc=True, errors="coerce")
+    if pd.isna(stamp):
+        return fallback
+    return stamp.tz_convert(EASTERN).date()
+
+
+def _parse_events(payload, team_by_name, day):
+    """Return (events, problems) for one scoreboard payload.
+
+    A malformed or invalid event is reported and skipped on its own; the
+    other events of the day are unaffected.
+    """
+    events, problems = [], []
+    for position, raw in enumerate(payload.get("events", [])):
+        try:
+            competition = raw["competitions"][0]
+            status = competition["status"]["type"]["name"]
+            sides = {}
+            for competitor in competition["competitors"]:
+                name = competitor["team"]["displayName"]
+                team = team_by_name[ESPN_TEAM_ALIASES.get(name, name)]
+                sides[competitor["homeAway"]] = {
+                    "team": team,
+                    "score": int(competitor["score"]),
+                    "winner": bool(competitor.get("winner")),
+                }
+            home, away = sides["home"], sides["away"]
+        except (KeyError, TypeError, ValueError, IndexError) as error:
+            problems.append({
+                "day": day.isoformat(),
+                "reason": f"unreadable event ({type(error).__name__})",
+            })
             continue
-        sides = {}
-        for competitor in competition["competitors"]:
-            name = competitor["team"]["displayName"]
-            team = team_by_name[ESPN_TEAM_ALIASES.get(name, name)]
-            sides[competitor["homeAway"]] = {
-                "team": team,
-                "score": int(competitor["score"]),
-                "winner": bool(competitor.get("winner")),
-            }
-        home, away = sides["home"], sides["away"]
+
         key = (str(home["team"]["id"]), str(away["team"]["id"]))
-        if key in games:
-            raise ValueError(f"Duplicate final game {key} in ESPN scoreboard.")
-        if home["score"] == away["score"]:
-            raise ValueError(f"Tied final score for {key}.")
-        if home["winner"] == away["winner"] or (
-            home["winner"] != (home["score"] > away["score"])
-        ):
-            raise ValueError(f"Winner flag disagrees with the score for {key}.")
-        games[key] = {"home": home, "away": away}
-    return games
+        event = {
+            "id": str(raw.get("id") or f"{day.isoformat()}:{position}:{key}"),
+            "key": key,
+            "status": status,
+            "final": status == FINAL_STATUS,
+            "date": _et_date(raw.get("date"), day),
+            "start_utc": pd.to_datetime(raw.get("date"), utc=True, errors="coerce"),
+            "home": home,
+            "away": away,
+            "label": f"{away['team']['abbreviation']} @ {home['team']['abbreviation']}",
+        }
+        if event["final"]:
+            if home["score"] == away["score"]:
+                problems.append({
+                    "day": day.isoformat(), "game": event["label"],
+                    "reason": "tied final score",
+                })
+                continue
+            if home["winner"] == away["winner"] or (
+                home["winner"] != (home["score"] > away["score"])
+            ):
+                problems.append({
+                    "day": day.isoformat(), "game": event["label"],
+                    "reason": "winner flag disagrees with the score",
+                })
+                continue
+        events.append(event)
+
+    finals = {}
+    for event in events:
+        if event["final"]:
+            finals.setdefault(event["key"], []).append(event)
+    duplicated = {key for key, items in finals.items() if len(items) > 1}
+    for key in duplicated:
+        problems.append({
+            "day": day.isoformat(), "game": finals[key][0]["label"],
+            "reason": "duplicate final for the same pairing",
+        })
+    events = [
+        event for event in events
+        if not (event["final"] and event["key"] in duplicated)
+    ]
+    return events, problems
 
 
 def _result_rows(game_id, day, game, season_id):
@@ -104,70 +206,276 @@ def _result_rows(game_id, day, game, season_id):
     return rows
 
 
-def fetch_missing_team_results(
-    scheduled, after_date, through_date, season_id="22026", fetch=None
+def _schedule_games(scheduled, have_game_ids):
+    """Scheduled games as dicts with a normalized ID, pairing and ET date."""
+    games = []
+    for _, row in scheduled.iterrows():
+        game_id = _normalize_game_id(row["gameId"])
+        try:
+            when = date.fromisoformat(str(row["game_date"]))
+        except ValueError:
+            continue
+        games.append({
+            "id": game_id,
+            "date": when,
+            "key": (str(row["homeTeam_teamId"]), str(row["awayTeam_teamId"])),
+            "regular": game_id.startswith(REGULAR_SEASON_PREFIX),
+            "have": game_id in have_game_ids,
+        })
+    return games
+
+
+def _match(events, games, window):
+    """One-to-one match of events to scheduled games by pairing and date.
+
+    The closest date wins, so a rematch inside the window cannot steal
+    another game's result. Returns {event id: scheduled game}.
+    """
+    by_key = {}
+    for game in games:
+        by_key.setdefault(game["key"], []).append(game)
+    options = []
+    for event in events:
+        for game in by_key.get(event["key"], []):
+            gap = abs((event["date"] - game["date"]).days)
+            if gap <= window:
+                options.append((gap, event["date"], game["date"],
+                                event["id"], game["id"], event, game))
+    options.sort(key=lambda item: item[:5])
+    matched, used = {}, set()
+    for _, _, _, event_id, game_id, event, game in options:
+        if event_id in matched or game_id in used:
+            continue
+        matched[event_id] = game
+        used.add(game_id)
+    # A final that is not on its scheduled date could belong to another
+    # still-open game of the same pairing inside the window. Guessing could
+    # settle the wrong game, so leave both unresolved instead.
+    for event in events:
+        game = matched.get(event["id"])
+        if game is None or event["date"] == game["date"]:
+            continue
+        rivals = [
+            other for other in by_key.get(event["key"], [])
+            if other["id"] != game["id"] and other["id"] not in used
+            and not other["have"]
+            and abs((event["date"] - other["date"]).days) <= window
+        ]
+        if rivals:
+            del matched[event["id"]]
+    return matched
+
+
+def scan_start(scheduled, have_game_ids, latest, today,
+               lookback=GAP_LOOKBACK_DAYS):
+    """First day to examine: the day after the snapshot, or earlier.
+
+    A scheduled regular-season game from the last ``lookback`` days that has
+    no saved result (for example one that finished after an earlier run) pulls
+    the start back to just before it, so such gaps are revisited. Older
+    unplayed games are ignored so one postponed game cannot stretch the scan
+    window forever.
+    """
+    start = latest
+    floor = latest - timedelta(days=lookback)
+    for game in _schedule_games(scheduled, have_game_ids):
+        if (
+            game["regular"] and not game["have"]
+            and floor <= game["date"] <= min(latest, today)
+        ):
+            start = min(start, game["date"] - timedelta(days=1))
+    return start
+
+
+def reconcile_results(
+    scheduled, after_date, through_date, season_id="22026", fetch=None,
+    have_game_ids=frozenset(), window=MATCH_WINDOW_DAYS,
+    grace=EXCUSE_GRACE_DAYS,
 ):
-    """Return (rows, complete_through) for the days after ``after_date``.
+    """Match ESPN finals to the saved schedule for days after ``after_date``.
 
     ``scheduled`` is the saved schedule with ``gameId``, ``game_date`` (ET,
-    text) and ``homeTeam_teamId`` / ``awayTeam_teamId`` columns. Days up to
-    ``through_date`` are examined in order; ``complete_through`` is the last
-    day whose scheduled games are all confirmed. Days without scheduled games
-    need no request. Raises EspnUnavailable if nothing could be confirmed
-    because ESPN failed.
+    text) and ``homeTeam_teamId`` / ``awayTeam_teamId`` columns.
+    ``have_game_ids`` are games whose results are already saved; ESPN finals
+    that match them are ignored. Raises EspnUnavailable only when the first
+    request fails and nothing has been confirmed yet.
     """
     fetch = fetch or fetch_scoreboard
     team_by_name = _team_lookup()
-    rows = []
-    complete_through = after_date
-    confirmed_with_espn = False
-    day = after_date + timedelta(days=1)
+    have = {_normalize_game_id(game_id) for game_id in have_game_ids}
+    games = _schedule_games(scheduled, have)
 
-    while day <= through_date and (day - after_date).days <= MAX_DAYS:
-        day_games = scheduled[scheduled["game_date"] == day.isoformat()]
-        if day_games.empty:
-            complete_through = day
-            day += timedelta(days=1)
-            continue
+    first_day = after_date + timedelta(days=1)
+    last_day = min(through_date, after_date + timedelta(days=MAX_DAYS))
+    needed = sorted({
+        game["date"] for game in games
+        if game["regular"] and not game["have"]
+        and first_day <= game["date"] <= last_day
+    })
 
-        game_ids = day_games["gameId"].map(_normalize_game_id)
-        regular = day_games[game_ids.str.startswith(REGULAR_SEASON_PREFIX)]
-        expected = {
-            (str(game["homeTeam_teamId"]), str(game["awayTeam_teamId"])):
-                _normalize_game_id(game["gameId"])
-            for _, game in regular.iterrows()
-        }
-        other = {
-            (str(game["homeTeam_teamId"]), str(game["awayTeam_teamId"]))
-            for _, game in day_games.drop(regular.index).iterrows()
-        }
+    outcome = ReconcileOutcome(rows=pd.DataFrame(columns=RESULT_COLUMNS),
+                               complete_through=after_date)
+    events, fetched, failed = {}, set(), set()
+    state = {"successes": 0, "consecutive_failures": 0}
 
+    def request(day):
+        """Fetch one day; returns False when the scan should stop."""
+        if state.get("stopped"):
+            return False
+        if day in fetched or day in failed:
+            return True
         try:
-            found = _final_games(fetch(day), team_by_name)
+            payload = fetch(day)
+            found, problems = _parse_events(payload, team_by_name, day)
         except EspnUnavailable:
-            if not confirmed_with_espn and not rows:
+            if state["successes"] == 0:
                 raise
-            logger.warning("ESPN became unavailable at %s; keeping earlier days.", day)
-            break
-        except (KeyError, TypeError, ValueError, IndexError) as error:
-            logger.warning("Rejected ESPN results for %s (%s: %s).",
-                           day, type(error).__name__, error)
+            failed.add(day)
+            state["consecutive_failures"] += 1
+            logger.warning("ESPN unavailable for %s.", day)
+        except (AttributeError, TypeError, ValueError) as error:
+            failed.add(day)
+            state["consecutive_failures"] += 1
+            logger.warning("Unusable ESPN payload for %s (%s).", day,
+                           type(error).__name__)
+        else:
+            state["successes"] += 1
+            state["consecutive_failures"] = 0
+            fetched.add(day)
+            outcome.days_requested.append(day.isoformat())
+            outcome.rejected.extend(problems)
+            for event in found:
+                events.setdefault(event["id"], event)
+            return True
+        # Two failures in a row mean an outage: stop rather than keep waiting.
+        if state["consecutive_failures"] >= 2:
+            state["stopped"] = True
+            return False
+        return True
+
+    for day in needed:
+        if not request(day):
             break
 
-        if set(expected) - set(found):
-            logger.info("ESPN has not finalized every game on %s yet.", day)
-            break
-        if set(found) - set(expected) - other:
-            logger.warning("ESPN reported unscheduled games on %s; day rejected.", day)
-            break
+    def unresolved_games(matched_ids):
+        return [
+            game for game in games
+            if game["regular"] and not game["have"]
+            and first_day <= game["date"] <= last_day
+            and game["id"] not in matched_ids
+        ]
 
-        confirmed_with_espn = True
-        for key, game_id in expected.items():
-            rows.extend(_result_rows(game_id, day, found[key], season_id))
-        complete_through = day
+    def final_ids(matches):
+        return {
+            game["id"] for event_id, game in matches.items()
+            if events[event_id]["final"]
+        }
+
+    matched = _match(list(events.values()), games, window)
+    # A game that is not final on its scheduled day may have been moved:
+    # look at the days around it before calling it unresolved.
+    extra = 0
+    for game in unresolved_games(final_ids(matched)):
+        # A game still to be played today can only have moved earlier.
+        lookahead = window if game["date"] < through_date else 0
+        for offset in range(-window, lookahead + 1):
+            day = game["date"] + timedelta(days=offset)
+            if (
+                first_day <= day <= last_day and day not in fetched
+                and day not in failed and extra < EXTRA_DAY_LIMIT
+            ):
+                extra += 1
+                if not request(day):
+                    break
+    matched = _match(list(events.values()), games, window)
+    matched_ids = final_ids(matched)
+
+    rows = []
+    for event_id, game in matched.items():
+        event = events[event_id]
+        if not event["final"] or not game["regular"] or game["have"]:
+            continue
+        if event["date"] != game["date"]:
+            outcome.moved.append({
+                "game_id": game["id"], "game": event["label"],
+                "scheduled_date": game["date"].isoformat(),
+                "played_date": event["date"].isoformat(),
+            })
+        rows.extend(_result_rows(game["id"], event["date"], event, season_id))
+
+    for event_id, event in events.items():
+        if event_id in matched or not event["final"]:
+            continue
+        if event["date"] <= after_date or event["date"] > through_date:
+            continue
+        outcome.unscheduled.append({
+            "game": event["label"], "date": event["date"].isoformat(),
+            "reason": "no scheduled game with this pairing within "
+                      f"{window} days",
+        })
+        logger.warning("ESPN final %s on %s matches no scheduled game; "
+                       "quarantined.", event["label"], event["date"])
+
+    seen_keys = {}
+    for event in events.values():
+        seen_keys.setdefault(event["key"], []).append(event)
+    unresolved_ids = set()
+    for game in unresolved_games(matched_ids):
+        around = range(
+            max((game["date"] - timedelta(days=window)), first_day).toordinal(),
+            (game["date"] + timedelta(days=grace)).toordinal() + 1,
+        )
+        covered = all(date.fromordinal(o) in fetched for o in around)
+        traces = [
+            event for event in seen_keys.get(game["key"], [])
+            if abs((event["date"] - game["date"]).days) <= window
+        ]
+        entry = {
+            "game_id": game["id"], "date": game["date"].isoformat(),
+        }
+        if traces and all(e["status"] in NOT_PLAYED_STATUSES for e in traces):
+            outcome.excused.append({**entry, "reason": "postponed or canceled"})
+        elif (
+            not traces and covered
+            and game["date"] <= through_date - timedelta(days=grace)
+        ):
+            outcome.excused.append(
+                {**entry, "reason": "not on ESPN's scoreboard; not played "
+                                    "as scheduled"})
+        else:
+            unresolved_ids.add(game["id"])
+            outcome.unresolved.append({
+                **entry,
+                "reason": "not final yet" if traces else "no ESPN result",
+            })
+
+    complete = after_date
+    day = first_day
+    unresolved_days = {
+        game["date"] for game in games if game["id"] in unresolved_ids
+    }
+    while day <= last_day:
+        if day in unresolved_days:
+            break
+        complete = day
         day += timedelta(days=1)
+    outcome.complete_through = complete
+    outcome.days_failed = sorted(d.isoformat() for d in failed)
 
     frame = pd.DataFrame(rows, columns=RESULT_COLUMNS)
     if frame.duplicated(["GAME_ID", "TEAM_ID"]).any():
         raise ValueError("ESPN results contain duplicate team-game rows.")
-    return frame, complete_through
+    outcome.rows = frame
+    return outcome
+
+
+def fetch_missing_team_results(
+    scheduled, after_date, through_date, season_id="22026", fetch=None,
+    have_game_ids=frozenset(),
+):
+    """Return (rows, complete_through) for the days after ``after_date``."""
+    outcome = reconcile_results(
+        scheduled, after_date, through_date, season_id=season_id,
+        fetch=fetch, have_game_ids=have_game_ids,
+    )
+    return outcome.rows, outcome.complete_through

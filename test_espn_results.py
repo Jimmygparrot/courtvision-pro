@@ -30,7 +30,8 @@ def scheduled(*games):
     } for game_id, day, home, away in games])
 
 
-def event(home, away, home_score, away_score, status="STATUS_FINAL", name=None):
+def event(home, away, home_score, away_score, status="STATUS_FINAL", name=None,
+          start=None, event_id=None):
     def side(abbr, score, home_away, other):
         return {
             "homeAway": home_away,
@@ -38,11 +39,16 @@ def event(home, away, home_score, away_score, status="STATUS_FINAL", name=None):
             "score": str(score),
             "winner": score > other,
         }
-    return {"competitions": [{
+    raw = {"competitions": [{
         "status": {"type": {"name": status}},
         "competitors": [side(home, home_score, "home", away_score),
                         side(away, away_score, "away", home_score)],
     }]}
+    if start:
+        raw["date"] = start
+    if event_id:
+        raw["id"] = event_id
+    return raw
 
 
 def board(*events):
@@ -50,10 +56,11 @@ def board(*events):
 
 
 def fetcher(boards, calls=None):
+    """Fake ESPN: days without a prepared board have no games."""
     def fetch(day):
         if calls is not None:
             calls.append(day)
-        value = boards[day]
+        value = boards.get(day, {"events": []})
         if isinstance(value, Exception):
             raise value
         return value
@@ -107,7 +114,7 @@ def test_clippers_alias_and_days_without_games_need_no_request():
     assert "LAC" in set(rows["TEAM_ABBREVIATION"])
 
 
-def test_unfinished_game_stops_at_the_last_complete_day():
+def test_unfinished_game_limits_only_the_confirmed_through_date():
     sched = scheduled(
         ("0022600055", "2026-11-21", "PHI", "MIA"),
         ("0022600056", "2026-11-22", "CHA", "CHI"),
@@ -120,22 +127,60 @@ def test_unfinished_game_stops_at_the_last_complete_day():
     }
     rows, through = run(sched, boards, through=date(2026, 11, 23))
 
+    # The unfinished game holds back "complete through", but the later final
+    # game is still recorded so its prediction can be settled.
     assert through == date(2026, 11, 21)
-    assert set(rows["GAME_ID"]) == {"0022600055"}
+    assert set(rows["GAME_ID"]) == {"0022600055", "0022600057"}
 
 
-@pytest.mark.parametrize("bad_board", [
-    board(event("PHI", "MIA", 111, 104), event("PHI", "MIA", 111, 104)),
-    board(event("PHI", "MIA", 111, 104), event("NYK", "CLE", 121, 102)),
-    board(event("PHI", "MIA", 100, 100)),
-])
-def test_duplicate_unscheduled_or_tied_results_are_rejected(bad_board):
+def test_duplicate_or_tied_results_are_rejected_without_blocking_others():
+    sched = scheduled(
+        ("0022600055", "2026-11-21", "PHI", "MIA"),
+        ("0022600056", "2026-11-21", "NYK", "CLE"),
+    )
+    cases = {
+        "duplicate": board(event("PHI", "MIA", 111, 104),
+                           event("PHI", "MIA", 111, 104),
+                           event("NYK", "CLE", 121, 102)),
+        "tied": board(event("PHI", "MIA", 100, 100),
+                      event("NYK", "CLE", 121, 102)),
+    }
+    for name, bad_board in cases.items():
+        out = espn_results.reconcile_results(
+            sched, date(2026, 11, 20), date(2026, 11, 21),
+            fetch=fetcher({date(2026, 11, 21): bad_board}))
+
+        # The bad game is refused; the good game on the same day is kept.
+        assert set(out.rows["GAME_ID"]) == {"0022600056"}, name
+        assert len(out.rejected) >= 1, name
+        assert [u["game_id"] for u in out.unresolved] == ["0022600055"], name
+        assert out.complete_through == date(2026, 11, 20), name
+
+
+def test_winner_flag_that_disagrees_with_the_score_is_rejected():
     sched = scheduled(("0022600055", "2026-11-21", "PHI", "MIA"))
-    rows, through = run(sched, {date(2026, 11, 21): bad_board},
-                        through=date(2026, 11, 21))
+    bad = event("PHI", "MIA", 111, 104)
+    bad["competitions"][0]["competitors"][0]["winner"] = False
+    bad["competitions"][0]["competitors"][1]["winner"] = True
 
-    assert rows.empty
-    assert through == date(2026, 11, 20)
+    out = espn_results.reconcile_results(
+        sched, date(2026, 11, 20), date(2026, 11, 21),
+        fetch=fetcher({date(2026, 11, 21): board(bad)}))
+
+    assert out.rows.empty
+    assert out.rejected[0]["reason"] == "winner flag disagrees with the score"
+
+
+def test_an_unscheduled_final_is_quarantined_not_added_and_blocks_nothing():
+    sched = scheduled(("0022600055", "2026-11-21", "PHI", "MIA"))
+    out = espn_results.reconcile_results(
+        sched, date(2026, 11, 20), date(2026, 11, 21),
+        fetch=fetcher({date(2026, 11, 21): board(
+            event("PHI", "MIA", 111, 104), event("NYK", "CLE", 121, 102))}))
+
+    assert set(out.rows["GAME_ID"]) == {"0022600055"}
+    assert [u["game"] for u in out.unscheduled] == ["CLE @ NYK"]
+    assert out.complete_through == date(2026, 11, 21)
 
 
 def test_non_regular_season_games_are_not_added_but_are_tolerated():
@@ -223,9 +268,11 @@ def test_loader_extends_stale_snapshot_without_nba_api(monkeypatch, tmp_path):
 
 
 def test_loader_off_day_is_fresh_without_any_request(monkeypatch, tmp_path):
-    write_loader_files(tmp_path, "2026-11-21", loader_schedule())
+    sched = scheduled(("0022600001", "2026-11-21", "PHI", "MIA"))
+    sched["gameDateTimeUTC"] = "2026-11-22T00:00:00Z"
+    write_loader_files(tmp_path, "2026-11-21", sched)
     calls = []
-    # The snapshot already has 11/21; 11/22 and 11/23 have no scheduled games.
+    # The snapshot already has the 11/21 game; 11/22 and 11/23 have no scheduled games.
     patch_loader(monkeypatch, tmp_path, date(2026, 11, 24), {}, calls)
 
     results = nba_predictions.load_current_season_team_games()

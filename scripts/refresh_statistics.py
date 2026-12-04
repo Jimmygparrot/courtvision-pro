@@ -36,6 +36,7 @@ import pandas as pd  # noqa: E402
 
 import espn_results  # noqa: E402
 import nba_predictions as nba  # noqa: E402
+import schedule_refresh  # noqa: E402
 from player_cache_updater import cli as player_cli  # noqa: E402
 from player_cache_updater.schema import SEASON as PLAYER_SEASON  # noqa: E402
 
@@ -117,16 +118,24 @@ def refresh_team_results(root, today, apply, fetch=None, probe=False):
         if probe:
             payload = (fetch or espn_results.fetch_scoreboard)(today)
             result["espn_events_today"] = len(payload.get("events", []))
-        new_rows, complete_through = espn_results.fetch_missing_team_results(
-            scheduled, latest, today,
+        have_ids = {game_id for game_id, _ in existing_pairs}
+        start = espn_results.scan_start(scheduled, have_ids, latest, today)
+        outcome = espn_results.reconcile_results(
+            scheduled, start, today,
             season_id="2" + nba.CURRENT_SEASON[:4], fetch=fetch,
+            have_game_ids=have_ids,
         )
+        new_rows, complete_through = outcome.rows, outcome.complete_through
     except Exception as error:
         result["message"] = f"ESPN results unavailable ({_safe(error)})."
         return result
 
     result["complete_through"] = complete_through.isoformat()
     result["current"] = complete_through >= today - timedelta(days=1)
+    result["discrepancies"] = outcome.summary()
+    result["moved"] = outcome.moved
+    result["unscheduled"] = outcome.unscheduled
+    result["unresolved"] = outcome.unresolved
 
     if not new_rows.empty:
         keys = list(zip(
@@ -265,17 +274,20 @@ def refresh_player_stats(root, apply, out_dir, backup_dir, reference_date,
 
 # --- status record ------------------------------------------------------------
 
-def compute_status(old, team, player, complete, now, run_url):
+def compute_status(old, team, player, complete, now, run_url, schedule=None):
     """Return the new status document (pure; the caller decides to write)."""
     status = copy.deepcopy(old) if old else {}
     status.setdefault("last_successful_update", None)
     status.setdefault("team_results", None)
     status.setdefault("player_stats", None)
     status["schema_version"] = STATUS_SCHEMA_VERSION
+    schedule = schedule or {"component": "schedule", "status": "up_to_date",
+                            "updated": False, "changes": []}
 
     if team["status"] in OK_STATES:
         status["team_results"] = {
             "latest_game_date": team["latest_game_date"],
+            "complete_through": team.get("complete_through"),
             "rows": team.get("rows"),
             "source": "saved snapshot extended with ESPN scoreboard finals",
         }
@@ -284,12 +296,18 @@ def compute_status(old, team, player, complete, now, run_url):
             "source_latest_game_date": player["source_latest_game_date"],
             "source": "sportsdataverse player_game_logs",
         }
+    if schedule["updated"]:
+        status["schedule"] = {
+            "last_corrected_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "games_corrected": [c["game_id"] for c in schedule["changes"]],
+        }
 
-    if team["updated"] or player["updated"]:
+    if team["updated"] or player["updated"] or schedule["updated"]:
         status["last_successful_update"] = {
             "utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "team_rows_added": team["new_rows"],
             "player_files_updated": player.get("files_applied", 0),
+            "schedule_games_corrected": len(schedule["changes"]),
             "run_url": run_url,
         }
 
@@ -298,7 +316,7 @@ def compute_status(old, team, player, complete, now, run_url):
         for item in (old or {}).get("last_errors", [])
     }
     errors = []
-    for part in (team, player):
+    for part in (team, player, schedule):
         if part["status"] == "error":
             key = (part["component"], part["message"])
             errors.append(previous.get(key) or {
@@ -351,6 +369,9 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
             f"{env.get('GITHUB_REPOSITORY', '')}/actions/runs/{env['GITHUB_RUN_ID']}"
         )
 
+    schedule = schedule_refresh.refresh_schedule(
+        Path(root) / SCHEDULE_CSV, today, apply, fetch=fetch,
+    )
     team = refresh_team_results(root, today, apply, fetch=fetch, probe=probe)
     reference = (
         date.fromisoformat(team["latest_game_date"])
@@ -361,12 +382,17 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
         reference, runner=player_runner,
     )
 
-    failed = team["status"] == "error" or player["status"] == "error"
+    failed = (
+        team["status"] == "error" or player["status"] == "error"
+        or schedule["status"] == "error"
+    )
     complete = (
         not failed and team["current"] and player["current"]
     )
     old = read_status(root)
-    new_status = compute_status(old, team, player, complete, now, run_url)
+    new_status = compute_status(
+        old, team, player, complete, now, run_url, schedule
+    )
     status_changed = False
     if apply:
         status_changed = write_status_if_changed(root, new_status)
@@ -378,6 +404,7 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
         "mode": "apply" if apply else "dry-run",
         "exit_code": exit_code,
         "complete": complete,
+        "schedule": schedule,
         "team_results": team,
         "player_stats": player,
         "status_file_changed": status_changed,
@@ -401,6 +428,18 @@ def render(outcome):
         lines.append(f"  ESPN reachable; {team['espn_events_today']} event(s) today.")
     if team["message"]:
         lines.append(f"  ERROR: {team['message']}")
+    discrepancies = team.get("discrepancies")
+    if discrepancies and any(discrepancies.values()):
+        lines.append(f"  Schedule differences: {discrepancies}")
+    schedule = outcome.get("schedule")
+    if schedule:
+        lines.append(
+            f"Schedule: {schedule['status']}; "
+            f"{len(schedule['changes'])} tipoff correction(s); "
+            f"{len(schedule['unscheduled'])} unknown ESPN game(s)."
+        )
+        if schedule["message"]:
+            lines.append(f"  ERROR: {schedule['message']}")
     lines.append(
         f"Player stats: {player['status']}; source latest game "
         f"{player['source_latest_game_date']}; new games "
@@ -421,6 +460,7 @@ def render(outcome):
 def unexpected_changes(porcelain_lines):
     """Problems for any change other than the allowed statistics files."""
     team_path = TEAM_CSV.as_posix()
+    schedule_path = SCHEDULE_CSV.as_posix()
     status_path = STATUS_JSON.as_posix()
     problems = []
     for line in porcelain_lines:
@@ -429,6 +469,8 @@ def unexpected_changes(porcelain_lines):
             continue
         code, path = line[:2], line[3:]
         if path == team_path and code == "M ":
+            continue
+        if path == schedule_path and code == "M ":
             continue
         if path == status_path and code in ("M ", "A "):
             continue

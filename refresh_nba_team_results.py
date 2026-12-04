@@ -1,6 +1,7 @@
-from nba_predictions import refresh_current_season_team_snapshot
+from nba_predictions import refresh_team_snapshot_with_fallback
 
 
 if __name__ == "__main__":
-    latest_game_date = refresh_current_season_team_snapshot()
+    # Uses the NBA API first and ESPN if stats.nba.com times out or refuses.
+    latest_game_date = refresh_team_snapshot_with_fallback()
     print(f"Current-season team results refreshed through {latest_game_date}.")
