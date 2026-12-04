@@ -330,10 +330,12 @@ def _extend_snapshot_with_espn(snapshot_games, snapshot_latest_date):
     is_stale = complete_through < today - timedelta(days=1)
     warning = None
     if is_stale:
+        detail = outcome.gap_detail()
         warning = (
             "Team results are confirmed only through "
             f"{pd.Timestamp(complete_through):%b} {complete_through.day}, "
             f"{complete_through.year}; newer games were not yet final."
+            + (f" Details: {detail}." if detail else "")
         )
     logger.info(
         "Team results extended with ESPN: new_rows=%d latest=%s complete=%s",
@@ -353,6 +355,8 @@ def _extend_snapshot_with_espn(snapshot_games, snapshot_latest_date):
     )
     games.attrs["complete_through"] = complete_through.isoformat()
     games.attrs["results_discrepancies"] = outcome.summary()
+    games.attrs["results_pending"] = outcome.unresolved[:10]
+    games.attrs["results_days_failed"] = list(outcome.days_failed)
     return games
 
 

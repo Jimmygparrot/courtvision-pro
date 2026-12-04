@@ -199,6 +199,75 @@ def test_non_regular_season_games_are_not_added_but_are_tolerated():
     assert through == date(2026, 11, 21)
 
 
+class FakeResponse:
+    def __init__(self, status=200, payload=None, bad_json=False):
+        self.status_code = status
+        self._payload = payload if payload is not None else {"events": []}
+        self._bad_json = bad_json
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            error = espn_results.requests.HTTPError(f"{self.status_code}")
+            error.response = self
+            raise error
+
+    def json(self):
+        if self._bad_json:
+            raise ValueError("not json")
+        return self._payload
+
+
+def script_requests(monkeypatch, *steps):
+    """Make requests.get return/raise each step in turn; returns call + sleep logs."""
+    calls, sleeps = [], []
+    queue = list(steps)
+
+    def fake_get(url, **kwargs):
+        calls.append(kwargs.get("params"))
+        step = queue.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    monkeypatch.setattr(espn_results.requests, "get", fake_get)
+    monkeypatch.setattr(espn_results.time, "sleep", sleeps.append)
+    return calls, sleeps
+
+
+@pytest.mark.parametrize("failure", [
+    espn_results.requests.Timeout("slow"),
+    espn_results.requests.ConnectionError("dropped"),
+    FakeResponse(503), FakeResponse(429), FakeResponse(200, bad_json=True),
+])
+def test_a_transient_scoreboard_failure_is_retried_and_then_succeeds(
+        monkeypatch, failure):
+    good = {"events": [{"id": "1"}]}
+    calls, sleeps = script_requests(monkeypatch, failure, FakeResponse(200, good))
+
+    assert espn_results.fetch_scoreboard(date(2026, 12, 2)) == good
+    assert len(calls) == 2 and sleeps == [espn_results.RETRY_DELAYS_SECONDS[0]]
+    assert calls[0] == {"dates": "20261202"}
+
+
+def test_a_scoreboard_that_keeps_failing_gives_up_after_the_attempt_limit(monkeypatch):
+    calls, sleeps = script_requests(
+        monkeypatch, *[espn_results.requests.Timeout("slow")] * 3)
+
+    with pytest.raises(espn_results.EspnUnavailable, match="Timeout"):
+        espn_results.fetch_scoreboard(date(2026, 12, 2))
+
+    assert len(calls) == espn_results.FETCH_ATTEMPTS and len(sleeps) == 2
+
+
+def test_a_missing_page_is_not_retried(monkeypatch):
+    calls, _ = script_requests(monkeypatch, FakeResponse(404))
+
+    with pytest.raises(espn_results.EspnUnavailable, match="HTTPError"):
+        espn_results.fetch_scoreboard(date(2026, 12, 2))
+
+    assert len(calls) == 1
+
+
 def test_first_request_failure_is_reported_as_unavailable():
     sched = scheduled(("0022600055", "2026-11-21", "PHI", "MIA"))
     with pytest.raises(espn_results.EspnUnavailable):

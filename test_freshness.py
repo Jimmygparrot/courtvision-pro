@@ -124,6 +124,69 @@ def test_predictions_stuck_for_days_warn(tmp_path):
                for w in report.warnings)
 
 
+# --- the results gap is explained, and pending games are not a warning ----------
+
+WAITING = [{"game_id": "0022600338", "date": "2026-12-03",
+            "game": "POR @ GSW", "reason": "not final yet"}]
+
+
+def test_a_stale_results_warning_names_the_games_it_is_waiting_on(tmp_path):
+    attrs = {"latest_game_date": "2026-12-03", "complete_through": "2026-12-01",
+             "results_pending": WAITING}
+
+    report = freshness.build_report(tmp_path, TODAY, attrs, [],
+                                    player_latest=date(2026, 12, 2))
+
+    message = next(w for w in report.warnings if "confirmed only through" in w)
+    assert "Dec 1, 2026" in message
+    assert "Waiting on 1 game(s): Dec 3 POR @ GSW (not final yet)." in message
+
+
+def test_a_stale_results_warning_says_when_espn_could_not_be_reached(tmp_path):
+    attrs = {"latest_game_date": "2026-12-03", "complete_through": "2026-12-01",
+             "results_days_failed": ["2026-12-02"]}
+
+    report = freshness.build_report(tmp_path, TODAY, attrs, [],
+                                    player_latest=date(2026, 12, 2))
+
+    message = next(w for w in report.warnings if "confirmed only through" in w)
+    assert "ESPN could not be reached for Dec 2 (temporary)" in message
+
+
+def test_games_still_in_progress_are_listed_but_do_not_make_results_look_stale(tmp_path):
+    attrs = {**GOOD_ATTRS, "latest_game_date": "2026-12-03",
+             "results_pending": WAITING}
+
+    report = freshness.build_report(tmp_path, TODAY, attrs, [],
+                                    player_latest=date(2026, 12, 2))
+
+    assert report.warnings == []
+    assert [w["game"] for w in report.results_waiting] == ["POR @ GSW"]
+
+
+def test_pending_games_are_shown_in_the_dashboard_without_a_warning():
+    app = run_render(waiting=WAITING)
+
+    captions = " ".join(c.value for c in app.caption)
+    assert not app.warning
+    assert "Dec 3 POR @ GSW (not final yet)" in captions
+    assert "predictions stay pending" in captions
+
+
+def test_degraded_results_are_rechecked_only_after_the_minimum_age():
+    stale = {"is_stale": True, "loaded_at": 1000.0}
+    failed_day = {"is_stale": False, "results_days_failed": ["2026-12-02"],
+                  "loaded_at": 1000.0}
+    healthy = {"is_stale": False, "loaded_at": 1000.0}
+
+    assert not freshness.should_reload(stale, 1000 + 60)       # too soon
+    assert freshness.should_reload(stale, 1000 + 121)
+    assert freshness.should_reload(failed_day, 1000 + 121)
+    assert not freshness.should_reload(healthy, 1000 + 99999)  # fine for the hour
+    assert not freshness.should_reload({"is_stale": True}, 5000)  # unstamped
+    assert not freshness.should_reload(None, 5000)
+
+
 def test_unknown_dates_warn_instead_of_being_assumed_fine(tmp_path):
     report = freshness.build_report(tmp_path, TODAY, None, None)
 
@@ -184,7 +247,8 @@ def render_script(report_json):
         last_settlement_utc=data["last_settlement"],
         pending_total=data["pending_total"],
         pending_overdue=data["pending_overdue"],
-        errors=data["errors"], warnings=data["warnings"])
+        errors=data["errors"], warnings=data["warnings"],
+        results_waiting=data.get("waiting", []))
     _f.render_freshness(report)
 
 
@@ -238,9 +302,9 @@ def test_unavailable_pending_count_is_not_shown_as_zero():
 # --- inside the real app --------------------------------------------------------
 
 def run_app(monkeypatch, view, results, pending):
+    loader = results if callable(results) else (lambda: results)
     monkeypatch.setattr(db, "read_pending", lambda *a, **k: pending)
-    monkeypatch.setattr(nba_predictions, "load_current_season_team_games",
-                        lambda: results)
+    monkeypatch.setattr(nba_predictions, "load_current_season_team_games", loader)
     monkeypatch.setattr(nba_predictions, "load_previous_season_team_games",
                         lambda: pd.DataFrame())
     monkeypatch.setattr(nba_predictions, "load_todays_matchups",
@@ -293,6 +357,72 @@ def test_game_winners_view_warns_when_results_stopped_at_december_1(
 
     warnings = " ".join(w.value for w in app.warning)
     assert "Game results are confirmed only through" in warnings
+
+
+def degraded_results():
+    """Results as served when ESPN failed for a day: confirmed only to Dec 1."""
+    today = datetime.now(freshness.EASTERN).date()
+    stuck = (today - timedelta(days=2)).isoformat()
+    frame = results_with(stuck, stuck)
+    frame.attrs.update(
+        is_stale=True, results_days_failed=[stuck], results_pending=[],
+        warning=f"Team results are confirmed only through {stuck}; newer games "
+                "were not yet final. Details: ESPN could not be reached.")
+    return frame
+
+
+def healthy_results():
+    today = datetime.now(freshness.EASTERN).date()
+    yesterday = (today - timedelta(days=1)).isoformat()
+    return results_with(yesterday, yesterday)
+
+
+def sequenced_loader(*frames):
+    calls = []
+
+    def load():
+        calls.append(1)
+        return frames[min(len(calls), len(frames)) - 1]
+
+    return load, calls
+
+
+def test_a_degraded_result_is_rechecked_instead_of_served_for_the_whole_hour(
+    monkeypatch
+):
+    loader, calls = sequenced_loader(degraded_results(), healthy_results())
+    monkeypatch.setattr(freshness, "DEGRADED_RECHECK_SECONDS", 0)
+
+    app = run_app(monkeypatch, "Prediction history", loader, pending=[])
+
+    assert not app.exception
+    assert len(calls) == 2  # stale load, then an automatic recheck
+    assert not any("confirmed only through" in w.value for w in app.warning)
+
+
+def test_a_fresh_degraded_result_is_not_hammered_within_the_recheck_window(
+    monkeypatch
+):
+    loader, calls = sequenced_loader(degraded_results(), healthy_results())
+
+    app = run_app(monkeypatch, "Prediction history", loader, pending=[])
+
+    assert len(calls) == 1
+    assert any("confirmed only through" in w.value for w in app.warning)
+
+
+def test_refresh_completed_game_results_reloads_and_clears_the_warning(monkeypatch):
+    loader, calls = sequenced_loader(degraded_results(), healthy_results())
+    app = run_app(monkeypatch, "Prediction history", loader, pending=[])
+    assert any("confirmed only through" in w.value for w in app.warning)
+
+    app.button(key="cv_refresh_prediction_history").click().run()
+
+    assert not app.exception
+    assert len(calls) == 2
+    assert not any("confirmed only through" in w.value for w in app.warning)
+    assert not any("Game results are confirmed only through" in w.value
+                   for w in app.warning)
 
 
 def test_player_props_view_shows_the_dashboard_too(monkeypatch):

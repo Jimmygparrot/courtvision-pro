@@ -25,6 +25,7 @@ scoreboard shows no trace of, once it is safely in the past, is "excused" as
 not played as scheduled and listed in the outcome.
 """
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
@@ -37,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 REQUEST_TIMEOUT_SECONDS = 8
+# One slow or dropped request must not decide a day's outcome: transient
+# failures are retried before the day counts as unavailable.
+FETCH_ATTEMPTS = 3
+RETRY_DELAYS_SECONDS = (0.5, 1.5)
 MAX_DAYS = 45
 MATCH_WINDOW_DAYS = 3
 EXCUSE_GRACE_DAYS = 3
@@ -82,19 +87,59 @@ class ReconcileOutcome:
             "days_failed": len(self.days_failed),
         }
 
+    def gap_detail(self, limit=3):
+        """Why ``complete_through`` stops where it does, in plain words."""
+        parts = []
+        if self.days_failed:
+            days = ", ".join(_short_date(d) for d in self.days_failed[:limit])
+            parts.append(
+                f"ESPN could not be reached for {days} (a temporary problem; "
+                "use Refresh to retry)")
+        waiting = [
+            f"{_short_date(item['date'])} {item.get('game', item['game_id'])}"
+            f" ({item['reason']})"
+            for item in self.unresolved[:limit]
+        ]
+        if waiting:
+            more = len(self.unresolved) - len(waiting)
+            parts.append(
+                f"waiting on {len(self.unresolved)} game(s): " + "; ".join(waiting)
+                + (f"; and {more} more" if more > 0 else ""))
+        return "; ".join(parts)
+
+
+def _short_date(value):
+    stamp = pd.Timestamp(value)
+    return f"{stamp:%b} {stamp.day}"
+
+
+def _retryable(error):
+    """Timeouts, dropped connections, rate limits and 5xx may succeed again."""
+    response = getattr(error, "response", None)
+    if response is not None:
+        return response.status_code == 429 or response.status_code >= 500
+    return True
+
 
 def fetch_scoreboard(day):
-    try:
-        response = requests.get(
-            SCOREBOARD_URL,
-            params={"dates": f"{day:%Y%m%d}"},
-            headers={"User-Agent": "CourtVisionPro/1.0"},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        return response.json()
-    except (requests.RequestException, ValueError) as error:
-        raise EspnUnavailable(type(error).__name__) from error
+    last_error = None
+    for attempt in range(FETCH_ATTEMPTS):
+        if attempt:
+            time.sleep(RETRY_DELAYS_SECONDS[min(attempt - 1, len(RETRY_DELAYS_SECONDS) - 1)])
+        try:
+            response = requests.get(
+                SCOREBOARD_URL,
+                params={"dates": f"{day:%Y%m%d}"},
+                headers={"User-Agent": "CourtVisionPro/1.0"},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as error:
+            last_error = error
+            if not _retryable(error):
+                break
+    raise EspnUnavailable(type(last_error).__name__) from last_error
 
 
 def _team_lookup():
@@ -206,19 +251,26 @@ def _result_rows(game_id, day, game, season_id):
     return rows
 
 
+def _abbreviation_by_id():
+    return {str(team["id"]): team["abbreviation"] for team in teams.get_teams()}
+
+
 def _schedule_games(scheduled, have_game_ids):
     """Scheduled games as dicts with a normalized ID, pairing and ET date."""
     games = []
+    abbreviations = _abbreviation_by_id()
     for _, row in scheduled.iterrows():
         game_id = _normalize_game_id(row["gameId"])
         try:
             when = date.fromisoformat(str(row["game_date"]))
         except ValueError:
             continue
+        home, away = str(row["homeTeam_teamId"]), str(row["awayTeam_teamId"])
         games.append({
             "id": game_id,
             "date": when,
-            "key": (str(row["homeTeam_teamId"]), str(row["awayTeam_teamId"])),
+            "key": (home, away),
+            "label": f"{abbreviations.get(away, '?')} @ {abbreviations.get(home, '?')}",
             "regular": game_id.startswith(REGULAR_SEASON_PREFIX),
             "have": game_id in have_game_ids,
         })
@@ -432,6 +484,7 @@ def reconcile_results(
         ]
         entry = {
             "game_id": game["id"], "date": game["date"].isoformat(),
+            "game": game["label"],
         }
         if traces and all(e["status"] in NOT_PLAYED_STATUSES for e in traces):
             outcome.excused.append({**entry, "reason": "postponed or canceled"})

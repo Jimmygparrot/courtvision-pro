@@ -109,6 +109,8 @@ class FreshnessReport:
     pending_total: int | None = None
     pending_overdue: int | None = None
     pending_stuck: int | None = None
+    results_waiting: list = field(default_factory=list)
+    results_days_failed: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
 
@@ -148,6 +150,12 @@ def build_report(root, today, results_attrs=None, pending_rows=None,
         parse_date(attrs.get("complete_through"))
         or parse_date(stored_team.get("complete_through"))
     )
+    # Games that are scheduled but not final stay pending; they are shown, and
+    # explain a "confirmed through" date, but never hide other results.
+    report.results_waiting = list(
+        attrs.get("results_pending")
+        or (stored_team.get("unresolved") if not attrs else None) or [])
+    report.results_days_failed = list(attrs.get("results_days_failed") or [])
 
     last = refresh.get("last_successful_update") or {}
     report.last_update_utc = last.get("utc")
@@ -162,6 +170,48 @@ def build_report(root, today, results_attrs=None, pending_rows=None,
 
     _add_warnings(report)
     return report
+
+
+def _waiting_text(report, limit=3):
+    return "; ".join(
+        f"{_fmt_short(parse_date(item.get('date')) or item.get('date'))} "
+        f"{item.get('game', item.get('game_id', 'game'))} "
+        f"({item.get('reason', 'no result yet')})"
+        for item in report.results_waiting[:limit])
+
+
+def describe_gap(report, limit=3):
+    """Plain-words reason for a results gap; empty when nothing is known."""
+    parts = []
+    if report.results_days_failed:
+        days = ", ".join(_fmt_short(parse_date(d) or d) for d in
+                         report.results_days_failed[:limit])
+        parts.append(f"ESPN could not be reached for {days} (temporary); use "
+                     "Refresh to retry.")
+    if report.results_waiting:
+        parts.append(f"Waiting on {len(report.results_waiting)} game(s): "
+                     f"{_waiting_text(report, limit)}.")
+    return " ".join(parts)
+
+
+def _fmt_short(value):
+    return f"{value:%b} {value.day}" if isinstance(value, date) else str(value)
+
+
+# A degraded result (stale, or ESPN failed for a day) is rechecked after this
+# many seconds instead of waiting out the one-hour cache.
+DEGRADED_RECHECK_SECONDS = 120
+
+
+def should_reload(attrs, now_seconds, min_age=None):
+    """True when cached results are degraded and old enough to try again."""
+    min_age = DEGRADED_RECHECK_SECONDS if min_age is None else min_age
+    attrs = attrs or {}
+    degraded = attrs.get("is_stale") is True or bool(attrs.get("results_days_failed"))
+    loaded_at = attrs.get("loaded_at")
+    if not degraded or not isinstance(loaded_at, (int, float)):
+        return False
+    return now_seconds - loaded_at >= min_age
 
 
 def _add_warnings(report):
@@ -186,7 +236,7 @@ def _add_warnings(report):
         report.warnings.append(
             f"Game results are confirmed only through {through:%b} "
             f"{through.day}, {through.year}. Newer games are not reflected "
-            "in predictions or settlement yet.")
+            f"in predictions or settlement yet. {describe_gap(report)}".rstrip())
 
     if report.pending_stuck:
         report.warnings.append(
@@ -241,6 +291,11 @@ def render_freshness(report):
                        if report.pending_overdue else None),
                 delta_color="off")
         st.caption(f"Last successful data update: {_fmt_utc(report.last_update_utc)}")
+        if report.results_waiting and not report.outdated:
+            st.caption(
+                "Games still awaiting a final result (their predictions stay "
+                "pending; other results are unaffected): "
+                + _waiting_text(report) + ".")
         st.caption("Last prediction settlement: "
                    f"{_fmt_utc(report.last_settlement_utc)}")
         if report.errors:

@@ -1,5 +1,5 @@
 import logging
-
+import time
 from nba_defense import get_defense_factors
 import streamlit as st
 import pandas as pd
@@ -173,6 +173,7 @@ if dashboard_view in {"Game winners", "Prediction history"}:
     def cached_team_game_logs():
         try:
             results = load_current_season_team_games()
+            results.attrs["loaded_at"] = time.time()
             return results, results.attrs.get("warning")
         except Exception as error:
             logger.exception(
@@ -186,7 +187,19 @@ if dashboard_view in {"Game winners", "Prediction history"}:
                 f"({type(error).__name__}).",
             )
 
-    show_freshness(cached_team_game_logs()[0].attrs)
+    def team_results():
+        """Cached results, rechecked early when they are degraded.
+
+        A stale result (or one where ESPN failed for a day) would otherwise
+        be served for the full hour even though a retry usually succeeds.
+        """
+        results, warning = cached_team_game_logs()
+        if freshness.should_reload(results.attrs, time.time()):
+            cached_team_game_logs.clear()
+            results, warning = cached_team_game_logs()
+        return results, warning
+
+    show_freshness(team_results()[0].attrs)
 
     if dashboard_view == "Game winners":
         tomorrow = today + timedelta(days=1)
@@ -232,7 +245,7 @@ if dashboard_view in {"Game winners", "Prediction history"}:
                 "Some scheduled matchups have no verifiable tipoff time; "
                 "pregame predictions for those games are withheld."
             )
-        current_results, results_warning = cached_team_game_logs()
+        current_results, results_warning = team_results()
         if current_results.empty:
             logger.warning(
                 "Game Winners team-results cache returned no rows; "
@@ -488,7 +501,7 @@ if dashboard_view in {"Game winners", "Prediction history"}:
     ):
         cached_team_game_logs.clear()
         st.rerun()
-    current_results, results_warning = cached_team_game_logs()
+    current_results, results_warning = team_results()
     if results_warning:
         st.warning(results_warning)
     actual_results = extract_completed_results(current_results)

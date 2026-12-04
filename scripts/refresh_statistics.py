@@ -51,6 +51,9 @@ EXIT_INCOMPLETE = 10
 
 MIN_PLAYER_COVERAGE = "0.9"
 MAX_CORRECTED_RECORDS = "300"
+# The player source (sportsdataverse) publishes a game day after team results
+# are available, so being one day behind is its normal, current state.
+PLAYER_SOURCE_LAG_DAYS = 1
 STATUS_SCHEMA_VERSION = 1
 
 OK_STATES = {"updated", "up_to_date", "pending"}
@@ -266,8 +269,11 @@ def refresh_player_stats(root, apply, out_dir, backup_dir, reference_date,
     else:
         result["status"] = "pending" if info.get("files_eligible") else "up_to_date"
     result["current"] = bool(
-        latest and (reference_date is None
-                    or date.fromisoformat(latest) >= reference_date)
+        latest and (
+            reference_date is None
+            or date.fromisoformat(latest)
+            >= reference_date - timedelta(days=PLAYER_SOURCE_LAG_DAYS)
+        )
     )
     return result
 
@@ -373,10 +379,13 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
         Path(root) / SCHEDULE_CSV, today, apply, fetch=fetch,
     )
     team = refresh_team_results(root, today, apply, fetch=fetch, probe=probe)
-    reference = (
-        date.fromisoformat(team["latest_game_date"])
-        if team["latest_game_date"] else today - timedelta(days=1)
-    )
+    # Players are judged against the last day whose games are all confirmed:
+    # the player source cannot be expected to include games still in progress.
+    known_dates = [
+        date.fromisoformat(value)
+        for value in (team["latest_game_date"], team["complete_through"]) if value
+    ]
+    reference = min(known_dates) if known_dates else today - timedelta(days=1)
     player = refresh_player_stats(
         root, apply, out_dir / "players", out_dir / "players_backup",
         reference, runner=player_runner,

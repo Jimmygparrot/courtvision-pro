@@ -114,6 +114,31 @@ def test_connection_diagnosis_is_read_only_and_runs_on_failure_or_request():
     assert "test_db_diagnostics.py" in scripts(workflow, "settle")
 
 
+def test_dry_runs_only_fail_on_errors_and_applied_runs_fail_when_incomplete():
+    step = steps(load(REFRESH), "refresh")["Fail the run if the refresh was not complete"]
+    condition = step["if"]
+
+    assert "steps.refresh.outputs.code == '1'" in condition  # a real error always fails
+    assert "steps.mode.outputs.mode == 'apply'" in condition  # incompleteness: apply only
+    assert "!= '0'" in condition
+
+
+def test_the_statistics_workflow_is_scheduled_several_times_a_day_and_targets_the_deployed_branch():
+    workflow = load(REFRESH)
+    cron = [item["cron"] for item in workflow[True]["schedule"]]
+
+    assert cron == ["11 */4 * * *"]  # six runs a day, no exact-hour gate
+    assert workflow["env"]["TARGET_BRANCH"] == "integration/postgres-on-live"
+
+
+def test_the_settlement_workflow_is_scheduled_daily_and_targets_the_deployed_branch():
+    workflow = load(SETTLE)
+    cron = [item["cron"] for item in workflow[True]["schedule"]]
+
+    assert cron == ["23 */4 * * *"]
+    assert workflow["env"]["TARGET_BRANCH"] == "integration/postgres-on-live"
+
+
 def test_the_since_input_is_validated_before_use():
     decide = steps(load(SETTLE), "settle")["Decide mode"]["run"]
     assert "[0-9]{4}-[0-9]{2}-[0-9]{2}" in decide

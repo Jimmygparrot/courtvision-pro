@@ -216,7 +216,8 @@ def test_updater_failure_is_an_error_and_does_not_mark_success(repo):
 
 
 def test_lagging_player_source_is_incomplete_until_it_catches_up(repo):
-    runner = player_runner(player_report(latest="2026-11-20", eligible=0, applied=False))
+    # Two days behind the team results is more than the source's normal lag.
+    runner = player_runner(player_report(latest="2026-11-19", eligible=0, applied=False))
 
     code, outcome = do_run(repo, runner=runner)
 
@@ -227,6 +228,35 @@ def test_lagging_player_source_is_incomplete_until_it_catches_up(repo):
     code, _ = do_run(repo, runner=player_runner(player_report(latest="2026-11-21")))
     assert code == rs.EXIT_COMPLETE
     assert rs.read_status(repo)["complete"] is True
+
+
+def test_a_player_source_one_day_behind_is_its_normal_current_state(repo):
+    runner = player_runner(player_report(latest="2026-11-20", eligible=0, applied=False))
+
+    code, outcome = do_run(repo, apply=False, runner=runner)
+
+    assert outcome["team_results"]["latest_game_date"] == "2026-11-21"
+    assert outcome["player_stats"]["current"] is True
+    assert code == rs.EXIT_COMPLETE
+
+
+def test_players_are_judged_against_confirmed_days_not_games_in_progress(repo):
+    # Nov 22 is final but the Nov 21 game is still in progress, so results are
+    # confirmed only through Nov 20 while the newest result is dated Nov 22.
+    scheduled(("0022600055", "2026-11-21", "CHA", "CHI"),
+              ("0022600056", "2026-11-22", "BOS", "MIA")
+              ).to_csv(repo / rs.SCHEDULE_CSV, index=False)
+    boards = {
+        date(2026, 11, 21): board(event("CHA", "CHI", 50, 48, status="STATUS_IN_PROGRESS")),
+        date(2026, 11, 22): board(event("BOS", "MIA", 101, 99)),
+    }
+    runner = player_runner(player_report(latest="2026-11-20", eligible=0, applied=False))
+
+    _, outcome = do_run(repo, apply=False, boards=boards, runner=runner)
+
+    assert outcome["team_results"]["latest_game_date"] == "2026-11-22"
+    assert outcome["team_results"]["complete_through"] == "2026-11-20"
+    assert outcome["player_stats"]["current"] is True
 
 
 def test_player_apply_counts_and_up_to_date_detection(repo):

@@ -336,3 +336,87 @@ def test_loader_snapshot_rows_are_never_altered_or_dropped(
     assert len(original) == 2
     assert pd.to_datetime(original["GAME_DATE"]).dt.date.eq(
         date(2026, 11, 30)).all()
+
+
+# --- why "confirmed through" stops where it does; pending never blocks others ----
+
+def finals_dec3_boards():
+    boards = dec2_boards()
+    boards[date(2026, 12, 3)] = board(
+        event("UTA", "HOU", 99, 97), event("GSW", "POR", 0, 0, status="STATUS_IN_PROGRESS"))
+    return boards
+
+
+def test_unfinished_games_stay_pending_and_never_block_finished_ones(
+    monkeypatch, tmp_path
+):
+    write_loader_files(tmp_path, "2026-11-30", dec2_schedule())
+    patch_loader(monkeypatch, tmp_path, date(2026, 12, 3), finals_dec3_boards())
+
+    results = nba_predictions.load_current_season_team_games()
+    winners = nba_predictions.extract_completed_results(results)
+
+    assert winners["0022600337"] == str(team("UTA")["id"])   # final Dec 3 game
+    assert "0022600338" not in winners                       # GSW/POR still on
+    assert winners["0022600336"] == str(team("ATL")["id"])   # moved Dec 2 game
+    assert results.attrs["complete_through"] == "2026-12-02"
+    waiting = results.attrs["results_pending"]
+    assert [(w["game_id"], w["game"]) for w in waiting] == [("0022600338", "POR @ GSW")]
+
+
+def test_a_postponed_game_does_not_hold_back_the_confirmed_date_or_other_results():
+    boards = dec2_boards()
+    boards[date(2026, 12, 2)] = board(
+        *[e for i, e in enumerate(boards[date(2026, 12, 2)]["events"]) if i != 0],
+        event("BOS", "CHA", 0, 0, status="STATUS_POSTPONED"),  # replaces its final
+    )
+
+    out = reconcile(dec2_schedule(), boards)
+
+    assert "0022600329" not in set(out.rows["GAME_ID"])
+    assert [e["game_id"] for e in out.excused] == ["0022600329"]
+    assert all(u["game_id"] != "0022600329" for u in out.unresolved)
+    assert out.complete_through == date(2026, 12, 2)
+    assert len(set(out.rows["GAME_ID"])) == 10  # every other Dec 2 game recorded
+
+
+def test_a_failed_day_is_named_in_the_warning_and_does_not_discard_later_results(
+    monkeypatch, tmp_path
+):
+    sched = scheduled(("0022600320", "2026-12-01", "MIA", "CHI"),
+                      *DEC2_GAMES)
+    boards = finals_dec3_boards()
+    boards[date(2026, 12, 1)] = board(event("MIA", "CHI", 100, 90))
+    boards[date(2026, 12, 2)] = espn_results.EspnUnavailable("Timeout")
+    write_loader_files(tmp_path, "2026-11-30", sched)
+    patch_loader(monkeypatch, tmp_path, date(2026, 12, 4), boards)
+
+    results = nba_predictions.load_current_season_team_games()
+
+    assert results.attrs["complete_through"] == "2026-12-01"
+    assert results.attrs["results_days_failed"] == ["2026-12-02"]
+    assert "ESPN could not be reached for Dec 2" in results.attrs["warning"]
+    assert "confirmed only through Dec 1, 2026" in results.attrs["warning"]
+    winners = nba_predictions.extract_completed_results(results)
+    assert winners["0022600320"] == str(team("MIA")["id"])   # before the gap
+    assert winners["0022600337"] == str(team("UTA")["id"])   # after the gap
+
+
+def test_a_game_that_is_not_final_is_named_in_the_stale_warning(
+    monkeypatch, tmp_path
+):
+    write_loader_files(tmp_path, "2026-11-30", dec2_schedule())
+    patch_loader(monkeypatch, tmp_path, date(2026, 12, 5), dec2_boards())
+
+    warning = nba_predictions.load_current_season_team_games().attrs["warning"]
+
+    assert "confirmed only through Dec 2, 2026" in warning
+    assert "waiting on 2 game(s)" in warning
+    assert "(not final yet)" in warning
+
+
+def test_the_outcome_labels_unresolved_games_for_people():
+    out = reconcile()
+
+    assert {u["game"] for u in out.unresolved} == {"HOU @ UTA", "POR @ GSW"}
+    assert "Dec 3 HOU @ UTA (not final yet)" in out.gap_detail()

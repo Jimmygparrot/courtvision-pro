@@ -157,7 +157,10 @@ jobs:
           exit 1
 
       - name: Fail the run if the refresh was not complete
-        if: always() && steps.refresh.outputs.code != '0'
+        # A dry run changes nothing, so "pending" is expected there; only a
+        # real error fails it. A scheduled or approved run also fails when
+        # data is still behind, so the gap is noticed and the next run retries.
+        if: always() && (steps.refresh.outputs.code == '1' || (steps.refresh.outputs.code != '0' && steps.mode.outputs.mode == 'apply'))
         shell: bash
         run: |
           echo "Refresh exit code was ${{ steps.refresh.outputs.code }}; a later scheduled run will retry."
