@@ -1,5 +1,5 @@
 {
-  "complete": false,
+  "complete": true,
   "last_errors": [],
   "last_successful_update": {
     "player_files_updated": 138,
@@ -23,7 +23,7 @@
   },
   "schema_version": 1,
   "team_results": {
-    "complete_through": "2026-12-04",
+    "complete_through": "2026-12-07",
     "latest_game_date": "2026-12-03",
     "rows": 650,
     "source": "saved snapshot extended with ESPN scoreboard finals"
