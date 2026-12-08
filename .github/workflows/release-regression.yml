@@ -1,0 +1,111 @@
+name: Release regression tests
+
+on:
+  push:
+    branches:
+      - fix/production-reliability
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: disposable-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install regression dependencies
+        run: |
+          python -m pip install -r requirements.txt pytest==9.2.0 PyYAML==6.0.4 pgserver==0.1.4
+
+      - name: Apply migrations to the disposable PostgreSQL service
+        shell: bash
+        env:
+          CI_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          mkdir -p test-reports
+          python -u - <<'PY' 2>&1 | tee test-reports/migrations.log
+          import os
+          from pathlib import Path
+
+          import psycopg
+
+          migrations = sorted(Path("supabase").glob("0[1-6]_*.sql"))
+          if [path.name[:2] for path in migrations] != ["01", "02", "03", "04", "05", "06"]:
+              raise SystemExit("Expected exactly migrations 01 through 06")
+
+          with psycopg.connect(
+              host="127.0.0.1", port=int(os.environ["CI_POSTGRES_PORT"]),
+              dbname="postgres", user="postgres", password="disposable-ci",
+              autocommit=True, connect_timeout=5,
+          ) as connection:
+              connection.execute("CREATE ROLE anon NOLOGIN")
+              connection.execute("CREATE ROLE authenticated NOLOGIN")
+              for migration in migrations:
+                  connection.execute(migration.read_text(encoding="utf-8"))
+                  print(f"Applied {migration.name}")
+              assert connection.execute(
+                  "SELECT to_regclass('public.nba_schedule_days') IS NOT NULL"
+              ).fetchone() == (True,)
+          PY
+
+      - name: Run the complete regression suite
+        shell: bash
+        run: |
+          python -u - <<'PY' 2>&1 | tee test-reports/pytest.log
+          from urllib.parse import quote, urlsplit
+          from xml.etree import ElementTree
+
+          import pytest
+          from pgserver.utils import PostmasterInfo
+
+          # The suite creates separate PostgreSQL clusters for its role and
+          # restore tests. On Linux, encode pgserver's socket directory in the
+          # URI authority so replacing the database path retains the socket.
+          original_uri = PostmasterInfo.get_uri
+
+          def database_uri(server, user="postgres", database=None):
+              uri = original_uri(server, user=user, database=database)
+              if server.socket_dir is None:
+                  return uri
+              path = urlsplit(uri).path
+              return f"postgresql://{quote(user, safe='')}:@{quote(str(server.socket_dir), safe='')}{path}"
+
+          PostmasterInfo.get_uri = database_uri
+          status = pytest.main(["-ra", "-p", "no:cacheprovider", "--junitxml=test-reports/junit.xml"])
+          if status:
+              raise SystemExit(status)
+          cases = ElementTree.parse("test-reports/junit.xml").findall(".//testcase")
+          if len(cases) != 415 or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Expected all 415 regression tests to run without skips")
+          PY
+
+      - name: Upload regression reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-regression-${{ github.sha }}
+          path: test-reports/
+          if-no-files-found: warn
+          retention-days: 14
