@@ -74,25 +74,27 @@ jobs:
         shell: bash
         run: |
           python -u - <<'PY' 2>&1 | tee test-reports/pytest.log
-          from urllib.parse import quote, urlsplit
           from xml.etree import ElementTree
 
           import pytest
-          from pgserver.utils import PostmasterInfo
+          from pgserver import postgres_server
+          from pgserver.utils import find_suitable_port
 
-          # The suite creates separate PostgreSQL clusters for its role and
-          # restore tests. On Linux, encode pgserver's socket directory in the
-          # URI authority so replacing the database path retains the socket.
-          original_uri = PostmasterInfo.get_uri
+          # Keep the suite's separate disposable clusters. The database
+          # environment fixture expects the same host/port URI it gets locally.
+          pg_ctl = postgres_server.pg_ctl
 
-          def database_uri(server, user="postgres", database=None):
-              uri = original_uri(server, user=user, database=database)
-              if server.socket_dir is None:
-                  return uri
-              path = urlsplit(uri).path
-              return f"postgresql://{quote(user, safe='')}:@{quote(str(server.socket_dir), safe='')}{path}"
+          def loopback_pg_ctl(args, **kwargs):
+              if args[-1] == "start":
+                  args = list(args)
+                  host_option = args.index('-h ""')
+                  socket_option = next(i for i, arg in enumerate(args) if arg.startswith("-k "))
+                  port = find_suitable_port("127.0.0.1")
+                  args[host_option] = f"-h 127.0.0.1 -p {port}"
+                  args[socket_option] = '-k ""'
+              return pg_ctl(args, **kwargs)
 
-          PostmasterInfo.get_uri = database_uri
+          postgres_server.pg_ctl = loopback_pg_ctl
           status = pytest.main(["-ra", "-p", "no:cacheprovider", "--junitxml=test-reports/junit.xml"])
           if status:
               raise SystemExit(status)
