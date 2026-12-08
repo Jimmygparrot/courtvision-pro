@@ -1,0 +1,18 @@
+2025-26 NBA Stats regular-season game logs, archived by SportsDataverse.
+
+Source player archive
+https://github.com/sportsdataverse/sportsdataverse-data/releases/download/nba_stats_player_game_logs/player_game_logs_2026.csv
+
+Source team archive
+https://github.com/sportsdataverse/sportsdataverse-data/releases/download/nba_stats_team_game_logs/team_game_logs_2026.csv
+
+Archive license
+Creative Commons Attribution 4.0 International
+https://github.com/sportsdataverse/sportsdataverse-data/blob/main/LICENSE
+https://creativecommons.org/licenses/by/4.0/
+
+CourtVision changes
+Filtered to regular-season rows, retained only fields used in the historical
+replay, sorted by game date and identity columns, and compressed the CSVs.
+Run scripts/build_opponent_backtest_fixture.py with the directory containing
+the two source CSVs to validate their SHA-256 digests and rebuild the fixtures.

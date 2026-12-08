@@ -15,9 +15,10 @@ database itself only accepts a winner on an unresolved row, for one of its two
 teams, at least 90 minutes after tipoff, and this job applies the same
 90-minute rule before sending anything. Re-running is harmless.
 
-Dry run by default: nothing is written unless ``--apply`` is given.
-Exit codes: 0 done, 1 error (results or database unavailable), 10 some
-predictions older than a day still have no result (will be retried).
+Use --canonical-db after installing the durable reconciliation migration.
+Dry run by default: nothing is written unless --apply is given.
+Exit codes: 0 complete, 1 operational error, 10 unresolved overdue
+predictions, rejected writes, or incomplete coverage.
 
 Recovery example (settle everything pending from December 2 onward):
     python scripts/settle_predictions.py --since 2026-12-02 --apply
@@ -37,6 +38,8 @@ import pandas as pd  # noqa: E402
 
 import db  # noqa: E402
 import nba_predictions as nba  # noqa: E402
+import reconciliation
+from slate_ingestion import worker_lock  # noqa: E402
 
 STATUS_JSON = Path("data") / "settlement_status.json"
 STATUS_SCHEMA_VERSION = 1
@@ -136,14 +139,16 @@ def write_status_if_changed(root, status):
 
 def run(apply, since=None, now=None, today=None, load=None,
         read=None, record=None, root=ROOT, write_status=False,
-        env=None):
+        env=None, canonical=False, fetch=None):
     """Settle what can be settled; returns (exit code, outcome dict)."""
     env = os.environ if env is None else env
     now = now or datetime.now(timezone.utc)
     today = today or nba._today_eastern()
+    if canonical:
+        return run_canonical(apply, since, now, today, root, write_status, env, fetch)
     load = load or nba.load_current_season_team_games
     read = read or (lambda since: db.read_pending(since, settleable_only=True))
-    record = record or nba.update_prediction_results
+    record = record or (lambda winners: db.record_results(winners, detailed=True))
     run_url = None
     if env.get("GITHUB_RUN_ID"):
         run_url = (
@@ -173,10 +178,27 @@ def run(apply, since=None, now=None, today=None, load=None,
         outcome["eligible"] = len(plan["eligible"])
         outcome["eligible_games"] = plan["eligible_games"]
         if apply and plan["eligible"]:
-            outcome["settled"] = int(record(plan["eligible"]))
+            written = record(plan["eligible"])
+            if isinstance(written, dict):
+                outcome["prediction_outcomes"] = [
+                    {**item, "state": written.get(item["game_id"], "write_rejected")}
+                    for item in plan["eligible_games"]
+                ]
+                outcome["settled"] = sum(
+                    item["state"] == "settled" for item in outcome["prediction_outcomes"]
+                )
+            else:
+                outcome["settled"] = int(written)
+                if outcome["settled"] < len(plan["eligible"]):
+                    outcome["undifferentiated_writes"] = True
         cutoff = (today - timedelta(days=STUCK_AFTER_DAYS)).isoformat()
-        outcome["stuck"] = sum(
-            1 for item in plan["no_result"] if item["game_date"] <= cutoff
+        unresolved = plan["no_result"] + plan["mismatch"] + plan["too_early"] + [
+            item for item in outcome.get("prediction_outcomes", [])
+            if item["state"] not in {"settled", "already_settled"}
+        ]
+        outcome["stuck"] = sum(item["game_date"] <= cutoff for item in unresolved)
+        outcome["pending_remaining"] = len(pending) - outcome["settled"] - sum(
+            item["state"] == "already_settled" for item in outcome.get("prediction_outcomes", [])
         )
     except db.HistoryUnavailable as exc:
         error = f"Prediction database unavailable ({exc})"
@@ -186,7 +208,11 @@ def run(apply, since=None, now=None, today=None, load=None,
 
     outcome["error"] = error
     code = (
-        EXIT_ERROR if error else EXIT_INCOMPLETE if outcome["stuck"] else EXIT_OK
+        EXIT_ERROR if error else EXIT_INCOMPLETE
+        if outcome["stuck"] or outcome.get("undifferentiated_writes") or any(
+            item["state"] in {"write_rejected", "settled_conflict"}
+            for item in outcome.get("prediction_outcomes", [])
+        ) else EXIT_OK
     )
     outcome["exit_code"] = code
     outcome["status_file_changed"] = False
@@ -195,6 +221,48 @@ def run(apply, since=None, now=None, today=None, load=None,
             read_status(root), outcome["settled"], error, now, run_url
         )
         outcome["status_file_changed"] = write_status_if_changed(root, new_status)
+    return code, outcome
+
+
+def run_canonical(apply, since, now, today, root, write_status, env, fetch):
+    outcome = {
+        "mode": "apply" if apply else "dry-run", "since": since,
+        "backend": "canonical_postgres", "results_through": None,
+        "results_confirmed_through": None, "pending": None, "settled": 0,
+        "no_result": [], "too_early": [], "mismatch": [], "stuck": 0,
+        "warning": None, "error": None, "status_file_changed": False,
+    }
+    try:
+        settings = db.load_settings(environ=env, secrets={}, role="courtvision_reconcile",
+                                    prefix="COURTVISION_RECONCILE_DB_")
+        with db.connect(settings) as connection:
+            with worker_lock(connection, lambda: db.connect(settings), apply):
+                outcome.update(reconciliation.run(connection, apply, today, now, since, fetch))
+        code = EXIT_INCOMPLETE if outcome["incomplete"] else EXIT_OK
+    except (db.HistoryUnavailable, db.psycopg.Error, ValueError) as error:
+        # Database exception details can contain deployment configuration.
+        outcome["error"] = (
+            str(error) if isinstance(error, ValueError) else
+            f"Canonical database operation failed ({type(error).__name__})."
+        )
+        code = EXIT_ERROR
+    outcome["exit_code"] = code
+    if apply and write_status:
+        run_id = env.get("GITHUB_RUN_ID")
+        run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env.get('GITHUB_REPOSITORY', '')}/actions/runs/{run_id}" if run_id else None
+        old = read_status(root)
+        status = compute_status(old, outcome["settled"], outcome["error"], now, run_url)
+        if code != EXIT_ERROR:
+            status["reconciliation"] = {
+                key: outcome[key] for key in (
+                    "coverage_start", "results_through", "results_confirmed_through",
+                    "reconciliation_queue_unresolved", "pending_remaining", "pending_overdue",
+                    "days_unavailable", "prediction_counts", "incomplete",
+                )
+            }
+        elif old and "reconciliation" in old:
+            status["reconciliation"] = old["reconciliation"]
+        outcome["status_file_changed"] = write_status_if_changed(root, status)
     return code, outcome
 
 
@@ -227,7 +295,14 @@ def render(outcome):
             names = ", ".join(f"{i['game']} ({i['game_date']})" for i in outcome[key][:6])
             lines.append(f"  {len(outcome[key])} {text}: {names}")
     if outcome["stuck"]:
-        lines.append(f"  {outcome['stuck']} older than {STUCK_AFTER_DAYS} days still lack a result.")
+        lines.append(f"  {outcome['stuck']} overdue predictions remain unresolved.")
+    if "prediction_outcomes" in outcome:
+        if "pending_remaining" in outcome:
+            lines.append(f"  Pending remaining: {outcome['pending_remaining']}.")
+        for item in outcome["prediction_outcomes"][:60]:
+            lines.append(f"    {item['game_date']}  {item['game']}  -> {item['state']}")
+    if outcome.get("days_unavailable"):
+        lines.append(f"  ESPN unavailable on {len(outcome['days_unavailable'])} checked day(s).")
     if outcome["error"]:
         lines.append(f"  ERROR: {outcome['error']}")
     lines.append(f"  Exit {outcome['exit_code']}.")
@@ -239,6 +314,8 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--apply", action="store_true",
                         help="Record results (default: dry run, no writes).")
+    parser.add_argument("--canonical-db", action="store_true",
+                        help="Use the migrated PostgreSQL game and reconciliation tables.")
     parser.add_argument("--since", type=date.fromisoformat,
                         help="Only predictions with a game date on or after YYYY-MM-DD.")
     parser.add_argument("--write-status", action="store_true",
@@ -248,9 +325,17 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
 
+    since = args.since.isoformat() if args.since else None
+    if not args.canonical_db:
+        try:
+            if db.canonical_settlement_active():
+                raise db.HistoryUnavailable("The database requires the --canonical-db settlement backend.")
+        except db.HistoryUnavailable as error:
+            print(f"Settlement cannot start: {error}", file=sys.stderr)
+            return EXIT_ERROR
     code, outcome = run(
-        args.apply, since=args.since.isoformat() if args.since else None,
-        root=args.root, write_status=args.write_status,
+        args.apply, since=since, root=args.root, write_status=args.write_status,
+        canonical=args.canonical_db,
     )
     print(render(outcome))
     if args.json:

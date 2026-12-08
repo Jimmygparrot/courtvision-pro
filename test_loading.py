@@ -20,9 +20,14 @@ import nba_stats
 import live_odds
 import nba_predictions
 
+real_get_player_games = nba_stats.get_player_games
+
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
+    import db
+    import todays_schedule
+
     monkeypatch.chdir(ROOT)
     st.cache_data.clear()
 
@@ -31,6 +36,8 @@ def offline(monkeypatch):
 
     monkeypatch.setattr(requests, 'get', blocked)
     monkeypatch.setattr(nba_stats, 'get_player_games', blocked)
+    monkeypatch.setattr(db, 'read_pending', lambda **kwargs: [])
+    monkeypatch.setattr(todays_schedule, 'cached_live_scoreboard', blocked)
     yield
     st.cache_data.clear()
 
@@ -60,8 +67,9 @@ def stat_metrics(at):
     return [m for m in at.metric if m.label not in FRESHNESS_METRICS]
 
 
-def game_logs():
-    return pd.DataFrame({
+def game_logs(player_id):
+    games = pd.DataFrame({
+        'Player_ID': [player_id] * 20,
         'Game_ID': [str(100 + i) for i in range(20)],
         'GAME_DATE': pd.date_range('2026-01-01', periods=20),
         'MATCHUP': ['BOS vs. NYK'] * 20,
@@ -70,6 +78,8 @@ def game_logs():
         'REB': [3 + i % 5 for i in range(20)],
         'AST': [2 + i % 6 for i in range(20)],
     })
+    games.attrs["verified_at"] = datetime.now(timezone.utc).isoformat()
+    return games
 
 
 def configure_odds(monkeypatch, player, team, calls):
@@ -106,6 +116,44 @@ def test_startup_renders_controls_without_external_requests():
     assert stat_metrics(at)[0].value == '—'
     for table in at.dataframe:
         pa.Table.from_pandas(table.value)
+
+
+def test_schedule_remains_visible_across_analytics_views(monkeypatch):
+    import todays_schedule
+    import db
+
+    game = {
+        "gameTimeUTC": "2026-12-07T00:30:00Z", "gameStatus": 1,
+        "homeTeam": {"teamId": 1610612738, "score": 0},
+        "awayTeam": {"teamId": 1610612752, "score": 0},
+    }
+    monkeypatch.setattr(todays_schedule, "cached_live_scoreboard", lambda key: {
+        "games": {"0022601234": game}, "updated": datetime.now(timezone.utc),
+    })
+    monkeypatch.setattr(nba_predictions, "load_todays_matchups",
+                        lambda day: (pd.DataFrame(), "test", None))
+    monkeypatch.setattr(nba_predictions, "load_current_season_team_games",
+                        lambda: pd.DataFrame())
+    monkeypatch.setattr(nba_predictions, "load_previous_season_team_games",
+                        lambda: pd.DataFrame())
+    monkeypatch.setattr(nba_predictions, "read_prediction_history",
+                        lambda: pd.DataFrame())
+    monkeypatch.setattr(nba_predictions, "save_prediction_snapshots",
+                        lambda *args, **kwargs: 0)
+    monkeypatch.setattr(nba_predictions, "update_prediction_results",
+                        lambda *args, **kwargs: 0)
+    monkeypatch.setattr(db, "read_pending", lambda **kwargs: [])
+    at = app()
+    for view in ("Player props", "Game winners", "Prediction history"):
+        at.get_by_key("cv_dashboard_view").set_value(view).run()
+        assert not at.exception
+        assert any(item.value == "Today's NBA Schedule" for item in at.subheader)
+        assert any(
+            "Score" in frame.value.columns
+            and ((frame.value["Home"] == "Boston Celtics")
+                 & (frame.value["Away"] == "New York Knicks")).any()
+            for frame in at.dataframe
+        )
 
 
 def test_game_winners_view_shows_empty_schedule_without_external_requests(
@@ -146,9 +194,9 @@ def test_game_winners_view_renders_predictions_and_pdf(monkeypatch):
         "tipoff_utc": (now + timedelta(hours=1)).astimezone(
             timezone.utc
         ).isoformat(),
-        "home_team_id": "1",
+        "home_team_id": "1610612738",
         "home_team": "Boston Celtics",
-        "away_team_id": "2",
+        "away_team_id": "1610612752",
         "away_team": "New York Knicks",
         "status": "scheduled",
     }])
@@ -237,9 +285,9 @@ def test_prediction_history_renders_eastern_times_and_both_probabilities(
         "tipoff_utc": (now + timedelta(hours=1)).astimezone(
             timezone.utc
         ).isoformat(),
-        "home_team_id": "1",
+        "home_team_id": "1610612738",
         "home_team": "Boston Celtics",
-        "away_team_id": "2",
+        "away_team_id": "1610612752",
         "away_team": "New York Knicks",
         "status": "scheduled",
     }])
@@ -251,6 +299,7 @@ def test_prediction_history_renders_eastern_times_and_both_probabilities(
     )
     history['actual_winner'] = None
     history['completed_at'] = None
+    history['settlement_status'] = 'canceled'
     monkeypatch.setattr(
         nba_predictions,
         'load_current_season_team_games',
@@ -282,6 +331,8 @@ def test_prediction_history_renders_eastern_times_and_both_probabilities(
     )
     assert 'Home win probability' in history_table.columns
     assert 'Away win probability' in history_table.columns
+    assert history_table.iloc[0]['Status'] == 'Canceled'
+    assert history_table.iloc[0]['Actual winner'] == ''
     assert 'Prediction timestamp (ET)' in history_table.columns
     assert 'Game Tipoff (ET)' in history_table.columns
     assert history_table.iloc[0]['Prediction timestamp (ET)'].endswith(
@@ -317,7 +368,7 @@ def test_statistics_failure_can_retry_and_widgets_do_not_reload(monkeypatch):
     calls = []
     def download(*args, **kwargs):
         calls.append(args)
-        return None if len(calls) <= 2 else game_logs()
+        return None if len(calls) <= 2 else game_logs(args[0])
     monkeypatch.setattr(nba_stats, 'get_player_games', download)
     at = app()
     button(at, 'Load Player Statistics').click().run()
@@ -339,11 +390,203 @@ def test_statistics_failure_can_retry_and_widgets_do_not_reload(monkeypatch):
     assert len(calls) == 3
 
 
+def test_failed_initial_player_load_retries_automatically(monkeypatch):
+    calls = []
+
+    def download(player_id, **kwargs):
+        calls.append(player_id)
+        if len(calls) <= 2:
+            raise RuntimeError("NBA statistics unavailable")
+        return game_logs(player_id)
+
+    monkeypatch.setattr(nba_stats, "get_player_games", download)
+    at = app()
+    player_id = at.selectbox(key="cv_player_id_select").value
+    button(at, "Load Player Statistics").click().run()
+    assert stat_metrics(at)[0].value == "—"
+    assert any("unavailable" in item.value for item in at.warning)
+    at.session_state[f"cv_games_checked_{player_id}"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=6)
+    ).isoformat()
+    at.run()
+    assert not at.exception
+    assert len(calls) == 3
+    assert stat_metrics(at)[0].value != "—"
+
+
+def test_loaded_player_is_refreshed_before_projection_and_failure_withholds_it(monkeypatch):
+    calls = []
+
+    def download(player_id, **kwargs):
+        calls.append(player_id)
+        games = game_logs(player_id)
+        if len(calls) == 2:
+            games.attrs["refresh_error"] = "Live player refresh failed."
+        if len(calls) >= 3:
+            games.loc[0, "PTS"] = 99
+        return games
+
+    monkeypatch.setattr(nba_stats, "get_player_games", download)
+    at = app()
+    player_id = at.selectbox(key="cv_player_id_select").value
+    button(at, "Load Player Statistics").click().run()
+    assert not at.exception
+    assert stat_metrics(at)[0].value != "—"
+    assert any("Latest verified game" in item.value for item in at.success)
+    assert any("Last successful player refresh" in item.value for item in at.caption)
+
+    games = at.session_state[f"cv_games_{player_id}"]
+    games.attrs["verified_at"] = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+    at.session_state[f"cv_games_checked_{player_id}"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=16)
+    ).isoformat()
+    at.run()
+    assert not at.exception
+    assert len(calls) == 2
+    assert stat_metrics(at)[0].value == "—"
+    assert any("withheld" in item.value for item in at.warning)
+    assert any("Live player refresh failed" in item.value for item in at.warning)
+
+    at.session_state[f"cv_games_checked_{player_id}"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=6)
+    ).isoformat()
+    at.run()
+    assert not at.exception
+    assert len(calls) == 3
+    assert stat_metrics(at)[0].value != "—"
+    assert at.session_state[f"cv_games_{player_id}"]["PTS"].max() == 99
+
+
+def test_player_selection_uses_roster_id_without_separate_metadata(monkeypatch):
+    roster = pd.DataFrame([
+        {"id": 1641723, "full_name": "Same Name", "team_name": "Boston Celtics"},
+        {"id": 1642383, "full_name": "Same Name", "team_name": "Boston Celtics"},
+        {"id": 12, "full_name": None, "team_name": "Boston Celtics"},
+        {"id": 13, "full_name": "NaN NaN", "team_name": "Boston Celtics"},
+        {"id": 14, "full_name": " ", "team_name": "Boston Celtics"},
+        {"id": None, "full_name": "Missing ID", "team_name": "Boston Celtics"},
+    ])
+    original_read_csv = pd.read_csv
+
+    def read_csv(path, *args, **kwargs):
+        if str(path) == "nba_players_teams.csv":
+            return roster.copy()
+        return original_read_csv(path, *args, **kwargs)
+
+    calls = []
+    monkeypatch.setattr(pd, "read_csv", read_csv)
+    monkeypatch.setattr(
+        nba_stats, "get_player_games",
+        lambda player_id, **kwargs: (calls.append(player_id), game_logs(player_id))[1],
+    )
+    at = app()
+    selector = at.selectbox(key="cv_player_id_select")
+    assert selector.options == ["Same Name (ID 1641723)", "Same Name (ID 1642383)"]
+    selector.select(1642383).run()
+    button(at, "Load Player Statistics").click().run()
+    assert not at.exception
+    assert calls == [1642383]
+    assert stat_metrics(at)[0].value != "—"
+
+
+def test_automatic_dashboard_displays_saved_pick_without_generating(monkeypatch):
+    import prediction_dashboard
+
+    monkeypatch.setenv("COURTVISION_AUTOMATIC_PREDICTIONS", "true")
+    monkeypatch.setattr(prediction_dashboard, "worker_health", lambda: (True, None))
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(prediction_dashboard, "player_records", lambda *_: [{
+        "game_id": "0022601215", "status": "scheduled", "projected_minutes": 35,
+        "points": 27, "rebounds": 6, "assists": 6, "pra": 39, "created_at": now,
+    }])
+    pick = {
+        "away_team": "New York Knicks", "home_team": "Boston Celtics", "predicted_winner": "Boston Celtics",
+        "win_probability": .65, "created_at": now, "canonical_tipoff": now, "canonical_status": "scheduled",
+        "model_version": "fixture model",
+    }
+    monkeypatch.setattr(prediction_dashboard, "winner_records", lambda day: ([pick], []))
+
+    def forbidden(*_, **__):
+        raise AssertionError("Dashboard should never generate a worker prediction")
+
+    monkeypatch.setattr(nba_predictions, "build_pregame_predictions", forbidden)
+    monkeypatch.setattr(nba_predictions, "save_prediction_snapshots", forbidden)
+    at = app()
+    assert any("Game ID" in table.value and "PRA" in table.value and table.value.iloc[0]["PRA"] == 39
+               for table in at.dataframe)
+    at.get_by_key("cv_dashboard_view").set_value("Game winners").run()
+    assert not at.exception
+    assert any("never reported" in msg.value for msg in at.warning)
+    assert any("Pick" in table.value and table.value.iloc[0]["Pick"] == "Boston Celtics"
+               for table in at.dataframe)
+
+
+def test_verified_projection_recalculates_after_same_game_revision(monkeypatch):
+    import verified_player_stats
+
+    monkeypatch.setenv("COURTVISION_VERIFIED_PLAYER_STATS", "true")
+    state = {"points": 20, "rebounds": 5, "assists": 4, "ready": True}
+
+    def read_verified(player_id, _season):
+        frame = game_logs(player_id)
+        frame["PTS"], frame["REB"], frame["AST"] = state["points"], state["rebounds"], state["assists"]
+        frame.attrs.update(
+            verification_backend="postgres", coverage_verified=state["ready"],
+            coverage_checked_at=datetime.now(timezone.utc).isoformat(),
+            refresh_error=None if state["ready"] else "Required box score is unavailable.",
+        )
+        return frame
+
+    monkeypatch.setattr(verified_player_stats, "read_player", read_verified)
+    # Exercise the actual canonical dispatch despite this file's offline guard.
+    monkeypatch.setattr(nba_stats, "get_player_games", real_get_player_games)
+    at = app()
+    button(at, "Load Player Statistics").click().run()
+    metrics = {m.label: m.value for m in stat_metrics(at)}
+    assert [metrics[k] for k in ("Points", "Rebounds", "Assists", "PRA")] == ["20.0", "5.0", "4.0", "29.0"]
+    state.update(points=27, rebounds=6, assists=6)
+    button(at, "Load Player Statistics").click().run()
+    metrics = {m.label: m.value for m in stat_metrics(at)}
+    assert [metrics[k] for k in ("Points", "Rebounds", "Assists", "PRA")] == ["27.0", "6.0", "6.0", "39.0"]
+    state["ready"] = False
+    button(at, "Load Player Statistics").click().run()
+    metrics = {m.label: m.value for m in stat_metrics(at)}
+    assert all(metrics[k] == chr(0x2014) for k in ("Points", "Rebounds", "Assists", "PRA"))
+
+
+def test_wrong_player_stats_are_not_used_in_projection(monkeypatch):
+    monkeypatch.setattr(
+        nba_stats, "get_player_games",
+        lambda player_id, **kwargs: game_logs(player_id + 1),
+    )
+    at = app()
+    button(at, "Load Player Statistics").click().run()
+    assert not at.exception
+    assert stat_metrics(at)[0].value == "—"
+    assert any("mismatched player IDs" in item.value for item in at.warning)
+
+
+def test_missing_team_metadata_keeps_valid_player_selectable(monkeypatch):
+    roster = pd.DataFrame([{"id": 1641723, "full_name": "Kobe Bufkin"}])
+    original_read_csv = pd.read_csv
+
+    def read_csv(path, *args, **kwargs):
+        if str(path) == "nba_players_teams.csv":
+            return roster.copy()
+        return original_read_csv(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", read_csv)
+    at = app()
+    assert at.selectbox(key="cv_player_id_select").value == 1641723
+    assert any("Unable to identify" in item.value for item in at.warning)
+
+
 def test_odds_load_without_stats_and_mixed_tables_serialize(monkeypatch):
     at = app()
-    player = at.selectbox(key='cv_player_select').value
+    player_id = at.selectbox(key='cv_player_id_select').value
     directory = pd.read_csv(ROOT / 'nba_players_teams.csv')
-    team = directory[directory.full_name == player].iloc[0].team_name
+    selected = directory[directory.id == player_id].iloc[0]
+    player, team = selected.full_name, selected.team_name
     calls = []
     configure_odds(monkeypatch, player, team, calls)
     button(at, 'Load / Refresh Live Odds').click().run()
@@ -388,12 +631,13 @@ def test_statistics_and_live_odds_enable_ev_without_more_downloads(monkeypatch):
     stats_calls = []
     def download(*args, **kwargs):
         stats_calls.append(args)
-        return game_logs()
+        return game_logs(args[0])
     monkeypatch.setattr(nba_stats, 'get_player_games', download)
     at = app()
-    player = at.selectbox(key='cv_player_select').value
+    player_id = at.selectbox(key='cv_player_id_select').value
     directory = pd.read_csv(ROOT / 'nba_players_teams.csv')
-    team = directory[directory.full_name == player].iloc[0].team_name
+    selected = directory[directory.id == player_id].iloc[0]
+    player, team = selected.full_name, selected.team_name
     calls = []
     configure_odds(monkeypatch, player, team, calls)
     button(at, 'Load Player Statistics').click().run()
@@ -425,15 +669,21 @@ def test_empty_current_season_uses_previous_season(monkeypatch):
     calls = []
     def download(player_id, season, **kwargs):
         calls.append(season)
-        return pd.DataFrame() if season == '2026-27' else game_logs()
+        if season == '2026-27':
+            games = pd.DataFrame()
+            games.attrs["verified_at"] = datetime.now(timezone.utc).isoformat()
+            return games
+        return game_logs(player_id)
     monkeypatch.setattr(nba_stats, 'get_player_games', download)
     at = app()
     button(at, 'Load Player Statistics').click().run()
     assert not at.exception
     assert calls == ['2026-27', '2025-26']
     assert stat_metrics(at)[0].value != '—'
-    player_box = at.selectbox(key='cv_player_select')
-    player_box.select(player_box.options[1]).run()
+    player_box = at.selectbox(key='cv_player_id_select')
+    directory = pd.read_csv(ROOT / 'nba_players_teams.csv')
+    next_id = next(int(value) for value in directory.id if value != player_box.value)
+    player_box.select(next_id).run()
     assert not at.exception
     assert stat_metrics(at)[0].value == '—'
     assert at.session_state['cv_live_results'] == []

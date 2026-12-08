@@ -22,6 +22,11 @@ REAL_CONNECT = psycopg.connect
 SECRET = "s3cret-test-password"
 
 
+@pytest.fixture(autouse=True)
+def allow_synthetic_team_ids(monkeypatch):
+    monkeypatch.setattr(nba, "NBA_TEAM_IDS", nba.NBA_TEAM_IDS | set("12345678"))
+
+
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     pgserver = pytest.importorskip("pgserver")

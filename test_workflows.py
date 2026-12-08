@@ -36,6 +36,53 @@ REFRESH = "refresh-statistics.yml"
 
 # --- retired workflows ---------------------------------------------------------
 
+def test_automatic_prediction_workflow_is_unattended_and_read_only_for_git():
+    workflow = load("generate-predictions.yml")
+    assert triggers(workflow)["schedule"] == [{"cron": "5,20,35,50 * * * *"}]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["generate"]["if"] == (
+        "vars.COURTVISION_COORDINATED_WORKERS != 'true' && vars.COURTVISION_AUTOMATIC_PREDICTIONS == 'true'"
+    )
+    assert triggers(workflow)["workflow_dispatch"]["inputs"]["apply"]["default"] is False
+    body = scripts(workflow, "generate")
+    assert "scripts/generate_predictions.py" in body and "git rev-parse HEAD" in body
+    assert "git push" not in body and "streamlit" not in body
+
+
+def test_verified_player_schedule_is_independent_and_opt_in():
+    workflow = load(REFRESH)
+    job = workflow["jobs"]["player_boxes"]
+    assert "COURTVISION_VERIFIED_PLAYER_STATS == 'true'" in job["if"]
+    assert "41 */4 * * *" in job["if"]
+    assert job["permissions"] == {"contents": "read"}
+    script = scripts(workflow, "player_boxes")
+    assert "scripts/refresh_verified_players.py" in script
+    assert "args+=(--apply)" in script
+
+
+def test_coordinated_workflow_has_exclusive_writers_and_independent_monitor():
+    workflow = load("coordinated-nba-workers.yml")
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["coordinated"]["if"] == "vars.COURTVISION_COORDINATED_WORKERS == 'true'"
+    assert triggers(workflow)["workflow_dispatch"]["inputs"]["apply"]["default"] is False
+    assert "scripts/run_coordinated_workers.py" in scripts(workflow, "coordinated")
+    assert "git push" not in scripts(workflow, "coordinated")
+    assert "courtvision-production-writers" in workflow["concurrency"]["group"]
+    for name in (REFRESH, SETTLE, "generate-predictions.yml"):
+        legacy = load(name)
+        assert "courtvision-production-writers" in legacy["concurrency"]["group"]
+        assert all("COURTVISION_COORDINATED_WORKERS != 'true'" in job["if"]
+                   for job in legacy["jobs"].values())
+    notify = next(step for step in workflow["jobs"]["coordinated"]["steps"]
+                  if step.get("name") == "Signal external uptime monitor")
+    assert "always()" in notify["if"] and "/fail" in notify["run"]
+    assert notify["env"]["HEALTHCHECK_URL"] == "${{ secrets.COURTVISION_HEALTHCHECK_URL }}"
+    watcher = load("watch-nba-workers.yml")
+    assert "schedule" in triggers(watcher)
+    assert watcher["permissions"] == {"contents": "read"}
+    assert "scripts/check_worker_health.py" in scripts(watcher, "health")
+
+
 def test_the_fragile_legacy_workflows_are_gone():
     assert not (WORKFLOWS / "update-nba-player-cache.yml").exists()
     assert not (WORKFLOWS / "refresh-nba-team-results.yml").exists()
@@ -130,7 +177,7 @@ def test_database_secrets_are_used_only_where_needed_and_never_echoed():
     for step in workflow["jobs"]["settle"]["steps"]:
         uses_secret = "secrets." in str(step.get("env", {}))
         assert uses_secret == (step["name"] in {
-            "Check database secrets are configured", "Settle predictions"}), step["name"]
+            "Check database secrets are configured", "Settle predictions", "Publish canonical games"}), step["name"]
     assert "secrets." not in scripts(workflow, "settle")  # never inside a script
     assert "set -x" not in body and "set -o xtrace" not in body
     for name in ("PASSWORD", "HOST", "USER_NAME", "CERT"):
@@ -146,6 +193,15 @@ def test_missing_secrets_fail_with_names_only():
 
 
 # --- what gets committed ----------------------------------------------------------
+
+def test_settlement_job_requires_zero_exit_and_keeps_publisher_opt_in():
+    workflow = load(SETTLE)
+    settle = steps(workflow, "settle")
+    assert settle["Require complete settlement"]["if"] == "always() && steps.settle.outputs.code != '0'"
+    assert "COURTVISION_CANONICAL_SETTLEMENT == 'true'" in settle["Publish canonical games"]["if"]
+    assert "${PIPESTATUS[@]}" in settle["Settle predictions"]["run"]
+    assert "--canonical-db" in settle["Settle predictions"]["run"]
+
 
 def test_settlement_commits_only_its_status_file():
     run = steps(load(SETTLE), "settle")["Commit the settlement status when it changed"]["run"]

@@ -1,0 +1,97 @@
+CourtVision Pro production release plan
+Phase 5B
+
+Approval and rehearsal
+
+1. Deploy nothing until the operator approves the migration and activation
+   window. Run the complete test suite with PostgreSQL available on the
+   supported CI operating system and Python version. Rehearse against a
+   disposable production-like PostgreSQL instance with the real endpoint type,
+   verify-full TLS, distinct restricted credentials, and negative access tests.
+2. Pause existing refresh, settlement, and prediction workflows and all legacy
+   database writers. Record the deployed Git revision and migration state.
+   Capture a managed recovery point and an encrypted logical dump. Restore to
+   a separate cluster and compare exact and recovered history rows, including
+   their created times, probabilities, recovered display strings, identity
+   evidence, grades, and model metadata. Rehearse role and grant restoration
+   separately without putting credentials in command output or Git.
+3. On an existing instance apply the missing scripts only, in numeric order.
+   A fresh installation needs 01 through 06. Stop on schema drift, incompatible
+   role attributes or unexpected outbound role memberships. Migration 06
+   revokes legacy app writes and both legacy recovery RPC grants. It preserves
+   archived rows and restricts recovery identity verification to an owner
+   reviewing the archived matchup against canonical evidence. The reconciliation
+   role grades through settle_canonical_prediction.
+
+Historical ingestion
+
+Use scripts/ingest_nba_schedule.py --from-date YYYY-MM-DD --through YYYY-MM-DD
+--limit 8 as a read-only preview. An approved --apply stores each source
+attempt and the verified NBA identities in PostgreSQL. Typical historical
+batches use 8 days, and the hard limit is 32. Dates without a receipt come
+first, then older failed or mismatched attempts. Reruns resume from the stored
+receipts. --refresh rechecks verified dates when the provider corrects them.
+A date is ready only while its stored official identities match the canonical
+inventory. An explicit NBA zero corroborated by an empty ESPN event list
+confirms a no-game date. A missing count, outage, or disagreement remains open.
+The separate verified_through watermark stops at the first open day.
+
+Set the current-season reconciliation coverage start to the audited current
+season opening date, and the player sample start to the supported current
+season/sample boundary. Apply official historical schedule batches through
+the prior ET day, including any date that requires settlement. The prior
+season team fallback requires 82 verified regular-season results per team
+for all 30 teams. Those older games with verified slates can reconcile outside
+the current-season confirmed-through window, so the team fallback does not
+require guessing whether every off-season date had games. Dates the NBA feed
+does not attest must remain unverified until an authoritative dated source
+can resolve them. Bootstrap complete boxes for up to 20 prior appearances
+per eligible player, with roster, trade, DNP and revision proof.
+Historical forecasts must not be generated or backdated during bootstrap.
+
+Coordinated scheduling and monitoring
+
+1. Publish the new workflow definitions to the GitHub default branch and the
+   reviewed code to integration/postgres-on-live as separately approved.
+   Keep legacy workflows paused. Supply the existing ingest, reconcile,
+   player and predict role-specific PostgreSQL credentials and shared
+   host/port/database/CA secrets. Configure repository and Streamlit
+   COURTVISION_COORDINATED_WORKERS for the coordinated rollout.
+2. Provision an external Healthchecks-compatible check with a 15-minute
+   period, grace sufficient for runner delay and execution (25 minutes is
+   a starting point), and an on-call notification channel. Store the HTTPS
+   ping URL as COURTVISION_HEALTHCHECK_URL. Successful scheduled cycles send
+   a success ping, incomplete or failed cycles send /fail, and the independent
+   service alerts when no ping arrives. A separate GitHub watchdog reads the
+   persisted heartbeat and flags missing, stuck, and incomplete runs. Rehearse
+   failure and missed-run notifications with a non-production monitor.
+3. Activate schedule ingestion first. Enable COURTVISION_CANONICAL_SETTLEMENT
+   and the database reconciliation switch only after verified inventory
+   checks. Enable verified player updates and populate the coverage window
+   before switching player reads. Enable automatic predictions last, after
+   both dependent stages are enabled and a read-only preview sees a ready
+   current slate and verified prior-day inputs. Use the distinct app mode
+   flags only after their database backends are ready.
+4. The coordinated workflow publishes straight to PostgreSQL, then settles,
+   refreshes boxes, and predicts. Its schedule is every 15 minutes. It makes
+   at most two dated NBA page requests per cycle for today and yesterday,
+   plus bounded reconciliation and box requests. It performs no Git writes.
+   Database transaction locks serialize approved writer tools, and each
+   consumer checks its persisted evidence. Use the standalone historical
+   ingestion CLI for older dates or the player CLI for specific revisions.
+5. Verify a full slate using read-only queries for nba_schedule_readiness,
+   nba_worker_runs, canonical backlog, immutable snapshots, and dashboard
+   history. Verify all provider outages and disputed dates remain visible
+   and every recorded prediction precedes authoritative tipoff. Rollback
+   never involves re-enabling the legacy permission grants.
+
+Rollback
+
+Pause coordinated and legacy writers first. Disable the affected application
+and worker flags or restore a known compatible read-only application revision.
+Leave migration 06, its canonical pregame checks and the restricted grants
+in place. A schema rollback that restores legacy insert privileges would
+remove the permanent pregame safeguard. Preserve all new and old history in
+the existing database. If a restore is necessary, recover to a separate
+target, compare historical rows and reconcile changes since the backup,
+then seek separate approval before switching traffic.

@@ -9,6 +9,7 @@ import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from nba_api.stats.static import teams
 
 
 logger = logging.getLogger(__name__)
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 CURRENT_SEASON = "2026-27"
 PREVIOUS_SEASON = "2025-26"
 NBA_TEAM_COUNT = 30
+NBA_TEAM_IDS = frozenset(str(team["id"]) for team in teams.get_teams())
 # Cloud hosts are refused by stats.nba.com, so a long wait only slows the app.
 NBA_API_FALLBACK_TIMEOUT_SECONDS = 10
 # After a failure, skip the NBA API for a while instead of waiting for the
@@ -63,7 +65,9 @@ def _game_status(value):
     status = str(value).strip().lower()
     if status in {"final", "completed"}:
         return "final"
-    if status in {"in progress", "live"}:
+    if status in {"postponed", "canceled"}:
+        return status
+    if status in {"in progress", "in_progress", "live", "halftime"}:
         return "in_progress"
     try:
         numeric_status = int(float(status))
@@ -73,12 +77,60 @@ def _game_status(value):
         return "final"
     if numeric_status == 2:
         return "in_progress"
-    return "scheduled"
+    if numeric_status == 1 or status == "scheduled":
+        return "scheduled"
+    return "unknown"
 
 
 def _normalize_game_id(value):
     game_id = str(value).strip()
     return game_id.zfill(10) if game_id.isdigit() else game_id
+
+
+def _valid_team_name(value):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    return not any(
+        part.casefold() in {"nan", "none", "null", "nat", "<na>", "tbd"}
+        for part in value.split()
+    )
+
+
+def _valid_team_id(value):
+    return str(value).strip() in NBA_TEAM_IDS
+
+
+def _display_team(team_id, name):
+    return name.strip() if _valid_team_id(team_id) and _valid_team_name(name) else "TBD"
+
+
+def _valid_matchup(game):
+    home_id = str(game.get("home_team_id", "")).strip()
+    away_id = str(game.get("away_team_id", "")).strip()
+    return (
+        _valid_team_id(home_id)
+        and _valid_team_id(away_id)
+        and home_id != away_id
+        and _valid_team_name(game.get("home_team"))
+        and _valid_team_name(game.get("away_team"))
+    )
+
+
+def _valid_prediction(row):
+    winner = row.get("predicted_winner")
+    return (
+        _valid_matchup(row)
+        and _valid_team_name(winner)
+        and winner in (row.get("home_team"), row.get("away_team"))
+    )
+
+
+def _schedule_team_name(team_id, city, name):
+    if not _valid_team_id(team_id) or not (
+        _valid_team_name(city) and _valid_team_name(name)
+    ):
+        return "TBD"
+    return f"{city.strip()} {name.strip()}"
 
 
 def format_eastern_datetime(value):
@@ -99,7 +151,15 @@ def _read_saved_schedule(path):
         "gameId": str,
         "homeTeam_teamId": str,
         "awayTeam_teamId": str,
-    })
+        "espn_event_id": str,
+        "home_score": str,
+        "away_score": str,
+    }, keep_default_na=False)
+    return _schedule_dates(schedule)
+
+
+def _schedule_dates(schedule):
+    schedule = schedule.copy()
     schedule["tipoff_utc"] = pd.to_datetime(
         schedule["gameDateTimeUTC"], utc=True, errors="coerce"
     )
@@ -109,22 +169,6 @@ def _read_saved_schedule(path):
         .dt.date.astype(str)
     )
     return schedule
-
-
-def _saved_schedule_covers(schedule_path, game_date):
-    """True when game_date (ET) lies within the saved schedule's date span."""
-    path = Path(schedule_path)
-    if not path.exists():
-        return False
-    try:
-        dates = _read_saved_schedule(path)["game_date"].dropna()
-    except (OSError, KeyError, ValueError, pd.errors.ParserError,
-            pd.errors.EmptyDataError):
-        return False
-    dates = dates[dates != "NaT"]
-    if dates.empty:
-        return False
-    return dates.min() <= str(game_date) <= dates.max()
 
 
 def _local_schedule(schedule_path, game_date):
@@ -137,22 +181,33 @@ def _local_schedule(schedule_path, game_date):
     if schedule.empty:
         return pd.DataFrame()
 
-    return pd.DataFrame({
+    matchups = pd.DataFrame({
         "game_id": schedule["gameId"].map(_normalize_game_id),
         "game_date": schedule["game_date"],
         "tipoff_utc": schedule["tipoff_utc"],
         "home_team_id": schedule["homeTeam_teamId"].astype(str),
-        "home_team": (
-            schedule["homeTeam_teamCity"].astype(str)
-            + " " + schedule["homeTeam_teamName"].astype(str)
-        ).str.strip(),
+        "home_team": [
+            _schedule_team_name(team_id, city, name)
+            for team_id, city, name in zip(
+                schedule["homeTeam_teamId"], schedule["homeTeam_teamCity"],
+                schedule["homeTeam_teamName"],
+            )
+        ],
         "away_team_id": schedule["awayTeam_teamId"].astype(str),
-        "away_team": (
-            schedule["awayTeam_teamCity"].astype(str)
-            + " " + schedule["awayTeam_teamName"].astype(str)
-        ).str.strip(),
+        "away_team": [
+            _schedule_team_name(team_id, city, name)
+            for team_id, city, name in zip(
+                schedule["awayTeam_teamId"], schedule["awayTeam_teamCity"],
+                schedule["awayTeam_teamName"],
+            )
+        ],
         "status": schedule["gameStatus"].map(_game_status),
     })
+    if {"home_score", "away_score"} <= set(schedule):
+        matchups["saved_score"] = (schedule["away_score"] + "-" + schedule["home_score"]).where(
+            schedule["away_score"].str.isdigit() & schedule["home_score"].str.isdigit(), ""
+        )
+    return matchups
 
 
 def _scoreboard_schedule(game_date, schedule_path):
@@ -193,9 +248,7 @@ def _scoreboard_schedule(game_date, schedule_path):
             str(away_team["id"]) if away_team else local.get("away_team_id")
         )
         if home_id is None or away_id is None:
-            raise ValueError(
-                f"Unable to map NBA scoreboard game {game_id} to its teams."
-            )
+            logger.warning("Unable to map NBA scoreboard game %s to its teams.", game_id)
 
         tipoff = pd.to_datetime(
             game.get("gameTimeUTC"),
@@ -215,13 +268,17 @@ def _scoreboard_schedule(game_date, schedule_path):
             "tipoff_utc": tipoff,
             "home_team_id": home_id,
             "home_team": (
-                local.get("home_team")
-                or (home_team["full_name"] if home_team else home_id)
+                local.get("home_team") if _valid_team_name(local.get("home_team"))
+                and _valid_team_id(home_id)
+                and local.get("home_team_id") == home_id
+                else (home_team["full_name"] if home_team else "TBD")
             ),
             "away_team_id": away_id,
             "away_team": (
-                local.get("away_team")
-                or (away_team["full_name"] if away_team else away_id)
+                local.get("away_team") if _valid_team_name(local.get("away_team"))
+                and _valid_team_id(away_id)
+                and local.get("away_team_id") == away_id
+                else (away_team["full_name"] if away_team else "TBD")
             ),
             "status": _game_status(game.get("gameStatus")),
         })
@@ -229,39 +286,112 @@ def _scoreboard_schedule(game_date, schedule_path):
     return pd.DataFrame(rows)
 
 
-def load_todays_matchups(game_date, schedule_path=None):
-    """Use the saved schedule when it has or rules out games for the date.
+def _live_scoreboard_schedule(live_games, game_date):
+    """Convert the live scoreboard into the common matchup schema."""
+    teams_by_id = {str(team["id"]): team["full_name"] for team in teams.get_teams()}
+    rows = []
+    for game_id, game in live_games.items():
+        home_id = str(game["homeTeam"]["teamId"])
+        away_id = str(game["awayTeam"]["teamId"])
+        rows.append({
+            "game_id": _normalize_game_id(game_id),
+            "game_date": str(game_date),
+            "tipoff_utc": pd.to_datetime(
+                game.get("gameTimeUTC"), utc=True, errors="coerce"
+            ),
+            "home_team_id": home_id,
+            "home_team": teams_by_id.get(home_id, "TBD"),
+            "away_team_id": away_id,
+            "away_team": teams_by_id.get(away_id, "TBD"),
+            "status": _game_status(game.get("gameStatus")),
+        })
+    return pd.DataFrame(rows)
 
-    The NBA scoreboard is queried only for dates outside the saved schedule.
-    """
+
+def overlay_live_schedule(local_games, live_games, game_date):
+    """Merge today's official observations by NBA ID and preserve saved-only games."""
+    from canonical_schedule import status_for
+
+    live = _live_scoreboard_schedule(live_games, game_date)
+    if live.empty:
+        return local_games
+    for game_id, game in live_games.items():
+        live.loc[live["game_id"] == _normalize_game_id(game_id), "status"] = _game_status(status_for(game))
+    if local_games.empty:
+        return live
+    saved = local_games.set_index("game_id")
+    current = live.reindex(columns=local_games.columns).set_index("game_id")
+    if "saved_score" in saved:
+        current["saved_score"] = saved["saved_score"].reindex(current.index, fill_value="")
+    for game_id in saved.index.intersection(current.index):
+        old, new = saved.loc[game_id], current.loc[game_id]
+        if _valid_matchup(old) and (
+            not _valid_matchup(new)
+            or (old["home_team_id"], old["away_team_id"]) != (new["home_team_id"], new["away_team_id"])
+        ):
+            current.loc[game_id] = old
+            current.loc[game_id, "status"] = "unknown"
+        elif (old["status"] in {"final", "canceled"} and new["status"] != old["status"]
+              or old["status"] in {"postponed", "in_progress"} and new["status"] in {"scheduled", "unknown"}):
+            # A lagging live board must not reopen a game or supersede a
+            # postponed record unless the NBA supplies a different tipoff.
+            if old["status"] != "postponed" or old["tipoff_utc"] == new["tipoff_utc"]:
+                current.loc[game_id] = old
+    missing = saved.loc[~saved.index.isin(current.index) & saved.index.str.fullmatch(r"[0-9]{10}")].copy()
+    missing.loc[missing["status"] == "scheduled", "status"] = "unknown"
+    return pd.concat([current, missing]).reset_index()
+
+
+def load_todays_matchups(game_date, schedule_path=None):
+    """Prefer today's live scoreboard; use saved rows when it is unavailable."""
     if schedule_path is None:
         schedule_path = ROOT / "data" / f"nba_schedule_{CURRENT_SEASON}.csv"
 
-    local_games = _local_schedule(schedule_path, game_date)
-    if not local_games.empty:
-        return local_games, "saved schedule", None
-    if _saved_schedule_covers(schedule_path, game_date):
-        # A date inside the saved season span with no games is an off day;
-        # skip the NBA API, which can hang for its full timeout.
-        return pd.DataFrame(), "saved schedule", None
     try:
-        live_games = _scoreboard_schedule(game_date, schedule_path)
+        local_games = _local_schedule(schedule_path, game_date)
+    except (OSError, KeyError, ValueError, pd.errors.ParserError,
+            pd.errors.EmptyDataError) as error:
+        logger.warning("Saved schedule could not be read: %s", error)
+        local_games = pd.DataFrame()
+    is_today = str(game_date) == str(_today_eastern())
+    if not is_today and not local_games.empty:
+        return local_games, "saved schedule", None
+    try:
+        if is_today:
+            from todays_schedule import cached_live_scoreboard
+
+            board = cached_live_scoreboard(str(game_date))["games"]
+            live_games = overlay_live_schedule(local_games, board, game_date) if board else pd.DataFrame()
+        else:
+            live_games = _scoreboard_schedule(game_date, schedule_path)
         if not live_games.empty:
             return live_games, "NBA scoreboard", None
         if local_games.empty:
             return live_games, "NBA scoreboard", None
+        if is_today:
+            local_games = local_games.copy()
+            local_games.loc[local_games["status"] == "scheduled", "status"] = "unknown"
         return (
             local_games,
             "saved schedule",
-            "No games were returned by the NBA scoreboard; using the saved schedule.",
+            "No games were returned by the NBA scoreboard; using the saved schedule."
+            + (" Pregame predictions are withheld until live status is available."
+               if is_today else ""),
         )
     except Exception as error:
+        logger.warning("NBA schedule lookup failed: %s", error)
         if not local_games.empty:
+            if is_today:
+                # Saved statuses can be stale after a reschedule.
+                local_games = local_games.copy()
+                local_games.loc[local_games["status"] == "scheduled", "status"] = "unknown"
             return (
                 local_games,
                 "saved schedule",
                 "The NBA schedule refresh failed "
-                f"({type(error).__name__}); using the saved schedule.",
+                f"({type(error).__name__}); using the saved schedule."
+                + (" Pregame predictions are withheld until live status is available."
+                   if is_today else ""),
             )
         return (
             pd.DataFrame(),
@@ -333,7 +463,8 @@ def _extend_snapshot_with_espn(snapshot_games, snapshot_latest_date):
         warning = (
             "Team results are confirmed only through "
             f"{pd.Timestamp(complete_through):%b} {complete_through.day}, "
-            f"{complete_through.year}; newer games were not yet final."
+            f"{complete_through.year}; newer games may be unfinished, "
+            "missing from the saved schedule, or unavailable."
         )
     logger.info(
         "Team results extended with ESPN: new_rows=%d latest=%s complete=%s",
@@ -396,7 +527,12 @@ def load_current_season_team_games():
 
     if snapshot_games is not None:
         age = _today_eastern() - snapshot_latest_date
-        if timedelta(0) <= age <= timedelta(days=1):
+        schedule_path = ROOT / "data" / f"nba_schedule_{CURRENT_SEASON}.csv"
+        try:
+            canonical = "nba_source" in pd.read_csv(schedule_path, nrows=0)
+        except (OSError, ValueError):
+            canonical = False
+        if not canonical and timedelta(0) <= age <= timedelta(days=1):
             logger.info(
                 "Using fresh current-season team snapshot through %s",
                 snapshot_latest_date,
@@ -897,8 +1033,14 @@ def build_pregame_predictions(
     if games is None or games.empty:
         return pd.DataFrame(columns=PREDICTION_COLUMNS)
 
+    completed = extract_completed_results(current_team_games)
     for _, game in games.iterrows():
+        if _normalize_game_id(game.get("game_id", "")) in completed:
+            continue
         if _game_status(game.get("status", "scheduled")) != "scheduled":
+            continue
+        if not _valid_matchup(game):
+            logger.warning("Skipping unresolved matchup %s", game.get("game_id"))
             continue
         tipoff = pd.to_datetime(game.get("tipoff_utc"), utc=True, errors="coerce")
         if pd.isna(tipoff) or tipoff <= pd.Timestamp(now):
@@ -1000,9 +1142,12 @@ def _pregame_rows(predictions, exclude_game_ids=frozenset()):
     """
     excluded = {_normalize_game_id(game_id) for game_id in exclude_game_ids}
     for row in predictions.to_dict("records"):
-        created = pd.to_datetime(row["created_at"], utc=True)
+        if not _valid_prediction(row):
+            logger.warning("Not saving invalid matchup %s", row.get("game_id"))
+            continue
+        created = pd.to_datetime(row["created_at"], utc=True, errors="coerce")
         tipoff = pd.to_datetime(row.get("tipoff_utc"), utc=True, errors="coerce")
-        if row.get("status") != "scheduled" or pd.isna(tipoff):
+        if row.get("status") != "scheduled" or pd.isna(tipoff) or pd.isna(created):
             continue
         if created >= tipoff:
             continue
@@ -1028,6 +1173,10 @@ def save_prediction_snapshots(
     if predictions is None or predictions.empty:
         return 0
 
+    eligible = list(_pregame_rows(predictions, exclude_game_ids))
+    if not eligible:
+        return 0
+
     if history_path is None:
         import db
 
@@ -1041,12 +1190,12 @@ def save_prediction_snapshots(
                 float(row["win_probability"]),
                 row["created_at"], row["model_version"], row["rating_source"],
             )
-            for row in _pregame_rows(predictions, exclude_game_ids)
+            for row in eligible
         ])
 
     saved = 0
     with _connect(history_path) as connection:
-        for row in _pregame_rows(predictions, exclude_game_ids):
+        for row in eligible:
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO predictions (
@@ -1153,6 +1302,8 @@ def prediction_accuracy(history):
     completed = history[
         history["actual_winner"].notna()
     ] if not history.empty else history
+    if "settlement_status" in completed:
+        completed = completed[completed["settlement_status"].eq("settled")]
     if completed.empty:
         return 0, None
     correct = (

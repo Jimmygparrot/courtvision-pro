@@ -1,0 +1,156 @@
+"""Bounded NBA slate verification, publication and historical progress."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+import os
+
+from psycopg import Error
+from psycopg.types.json import Jsonb
+import requests
+
+import canonical_schedule as canonical
+import espn_results
+
+EASTERN = ZoneInfo("America/New_York")
+MAX_DAYS = 32
+PUBLICATION_MAX_AGE = timedelta(minutes=10)
+READY_SQL = """
+    SELECT game_date, ready, verified_at, board, reason, state
+    FROM public.nba_schedule_readiness WHERE game_date=%s
+"""
+
+
+def coordinated_enabled():
+    return os.environ.get("COURTVISION_COORDINATED_WORKERS", "").lower() == "true"
+
+
+def installed(connection):
+    with connection.transaction():
+        return connection.execute(
+            "SELECT to_regclass('public.nba_schedule_readiness') IS NOT NULL AS installed"
+        ).fetchone()["installed"]
+
+
+def acquire_cycle(connection):
+    return connection.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('courtvision:worker-cycle',0)) AS locked"
+    ).fetchone()["locked"]
+
+
+@contextmanager
+def worker_lock(connection, connect, apply):
+    if not apply or not installed(connection):
+        yield
+        return
+    with connect() as lock, lock.transaction():
+        if not acquire_cycle(lock):
+            raise ValueError("A coordinated database writer is already running")
+        lock.execute("SET LOCAL idle_in_transaction_session_timeout='0'")
+        yield
+
+
+def read_day(day, nba_fetch, espn_fetch):
+    try:
+        board = canonical.page_scoreboard(nba_fetch(day), day, None)
+        rows = {key: canonical.official_game(game, "nba_games_page") for key, game in board.items()}
+        if any(row["gameStatus"] == "unknown" or "0" in canonical.pairing(row) for row in rows.values()):
+            return None, "unresolved_nba_identity"
+    except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
+        return None, "unconfirmed_nba_date"
+    try:
+        payload = espn_fetch(day)
+        if not isinstance(payload.get("events"), list):
+            raise ValueError("Missing ESPN event feed")
+        events, rejected = espn_results._parse_events(payload, espn_results._team_lookup(), day)
+        if rejected or any(event["date"] != day for event in events):
+            raise ValueError("Incomplete ESPN event feed")
+        by_id = {event["id"]: event for event in events}
+        if len(by_id) != len(events):
+            raise ValueError("Duplicate ESPN event")
+        canonical.link_espn(rows, by_id)
+    except (espn_results.EspnUnavailable, AttributeError, KeyError, TypeError, ValueError):
+        if not rows:
+            return None, "no_game_date_not_corroborated"
+        return (board, rows), "nba_verified_espn_unavailable"
+    if not rows and events:
+        return None, "no_game_date_disputed"
+    return (board, rows), "verified_nba_slate" if rows else "confirmed_no_games"
+
+
+def note_day(connection, day, observed_at, receipt, reason):
+    board, rows = receipt if receipt is not None else (None, {})
+    identities = {
+        key: [row["gameDateTimeUTC"], *canonical.pairing(row)] for key, row in rows.items()
+    }
+    with connection.transaction():
+        connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                           (f"courtvision:slate:{day}",))
+        existing = connection.execute(
+            "SELECT attempted_at FROM public.nba_schedule_days WHERE game_date=%s", (day,),
+        ).fetchone()
+        if existing and existing["attempted_at"] > observed_at:
+            return
+        if rows:
+            canonical.upsert_postgres(connection, rows.values())
+        connection.execute(
+            """
+            INSERT INTO public.nba_schedule_days
+                (game_date,et_start,et_end,attempted_at,verified_at,state,reason,board,identities)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (game_date) DO UPDATE SET attempted_at=EXCLUDED.attempted_at,
+                et_start=EXCLUDED.et_start,et_end=EXCLUDED.et_end,
+                verified_at=COALESCE(EXCLUDED.verified_at,nba_schedule_days.verified_at),
+                state=EXCLUDED.state,reason=EXCLUDED.reason,
+                board=COALESCE(EXCLUDED.board,nba_schedule_days.board),
+                identities=COALESCE(EXCLUDED.identities,nba_schedule_days.identities)
+            """,
+            (day, datetime.combine(day, time.min, EASTERN),
+             datetime.combine(day + timedelta(days=1), time.min, EASTERN),
+             observed_at, observed_at if receipt is not None else None,
+             "verified" if receipt is not None else "unverified", reason,
+             Jsonb(board) if receipt is not None else None,
+             Jsonb(identities) if receipt is not None else None),
+        )
+
+
+def backfill(connection, first, last, apply=False, *, limit=8, refresh=False,
+             nba_fetch=canonical.fetch_games_page, espn_fetch=espn_results.fetch_scoreboard):
+    if first > last or (last - first).days > 1095 or not 1 <= limit <= MAX_DAYS:
+        raise ValueError("Invalid schedule date range or request limit")
+    connection.autocommit = True
+    inventory = connection.execute(
+        """
+        SELECT x.day::date AS game_date, r.ready, r.attempted_at
+        FROM generate_series(%s::timestamp,%s::timestamp,interval '1 day') AS x(day)
+        LEFT JOIN public.nba_schedule_readiness r ON r.game_date=x.day::date
+        ORDER BY r.attempted_at NULLS FIRST,x.day
+        """, (first, last),
+    ).fetchall()
+    days = [row["game_date"] for row in inventory if refresh or not row["ready"]][:limit]
+    observed_at = connection.execute("SELECT clock_timestamp() AS stamp").fetchone()["stamp"]
+
+    def fetch(day):
+        return read_day(day, nba_fetch, espn_fetch)
+
+    outcomes = {}
+    with ThreadPoolExecutor(max_workers=min(4, limit)) as pool:
+        for day, (receipt, reason) in zip(days, pool.map(fetch, days)):
+            if apply:
+                try:
+                    note_day(connection, day, observed_at, receipt, reason)
+                except Error:
+                    reason = "canonical_publication_conflict"
+                    note_day(connection, day, observed_at, None, reason)
+            outcomes[day.isoformat()] = reason
+    ready = connection.execute(
+        "SELECT game_date FROM public.nba_schedule_readiness WHERE ready AND game_date BETWEEN %s AND %s",
+        (first, last),
+    ).fetchall()
+    available = {row["game_date"] for row in ready}
+    through = first - timedelta(days=1)
+    while through < last and through + timedelta(days=1) in available:
+        through += timedelta(days=1)
+    return {"verified_days": len(available), "unverified_days": len(inventory) - len(available),
+            "verified_through": through.isoformat() if through >= first else None,
+            "attempts": outcomes}

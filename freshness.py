@@ -90,6 +90,8 @@ def summarize_pending(rows, today):
     total = overdue = stuck = 0
     for row in rows or []:
         total += 1
+        if row.get("disposition") == "postponed":
+            continue
         when = parse_date(row.get("game_date"))
         if when is None or when < today:
             overdue += 1
@@ -104,6 +106,8 @@ class FreshnessReport:
     player_latest: date | None = None
     results_latest: date | None = None
     results_confirmed_through: date | None = None
+    durable_reconciliation: bool = False
+    per_player_verification: bool = False
     last_update_utc: str | None = None
     last_settlement_utc: str | None = None
     pending_total: int | None = None
@@ -122,21 +126,22 @@ def _days(today, when):
 
 
 def build_report(root, today, results_attrs=None, pending_rows=None,
-                 player_latest=None):
+                 player_latest=None, per_player_verification=False, worker_run=None):
     """Assemble the report from files, loader metadata and pending rows.
 
     ``pending_rows`` is None when the database could not be read.
     """
     root = Path(root)
-    report = FreshnessReport(today=today)
+    report = FreshnessReport(today=today, per_player_verification=per_player_verification)
     refresh = read_json(root / REFRESH_STATUS) or {}
     settlement = read_json(root / SETTLEMENT_STATUS) or {}
 
-    stored_player = (refresh.get("player_stats") or {}).get("source_latest_game_date")
-    report.player_latest = (
-        player_latest or latest_player_game_date(root / PLAYER_CACHE_DIR)
-        or parse_date(stored_player)
-    )
+    if not per_player_verification:
+        stored_player = (refresh.get("player_stats") or {}).get("source_latest_game_date")
+        report.player_latest = (
+            player_latest or latest_player_game_date(root / PLAYER_CACHE_DIR)
+            or parse_date(stored_player)
+        )
 
     attrs = results_attrs or {}
     stored_team = refresh.get("team_results") or {}
@@ -144,10 +149,15 @@ def build_report(root, today, results_attrs=None, pending_rows=None,
         parse_date(attrs.get("latest_game_date"))
         or parse_date(stored_team.get("latest_game_date"))
     )
-    report.results_confirmed_through = (
-        parse_date(attrs.get("complete_through"))
-        or parse_date(stored_team.get("complete_through"))
-    )
+    durable = settlement.get("reconciliation")
+    report.durable_reconciliation = isinstance(durable, dict)
+    if report.durable_reconciliation:
+        report.results_confirmed_through = parse_date(durable.get("results_confirmed_through"))
+    else:
+        report.results_confirmed_through = (
+            parse_date(attrs.get("complete_through"))
+            or parse_date(stored_team.get("complete_through"))
+        )
 
     last = refresh.get("last_successful_update") or {}
     report.last_update_utc = last.get("utc")
@@ -155,6 +165,18 @@ def build_report(root, today, results_attrs=None, pending_rows=None,
     report.errors = list(refresh.get("last_errors") or [])
     if settlement.get("last_error"):
         report.errors.append({"component": "settlement", **settlement["last_error"]})
+
+    if worker_run is not None:
+        stages = worker_run.get("stages", {})
+        outcomes = stages.get("settlement", {})
+        report.durable_reconciliation = True
+        report.results_latest = parse_date(outcomes.get("results_through"))
+        report.results_confirmed_through = parse_date(outcomes.get("confirmed_through"))
+        report.last_settlement_utc = outcomes.get("checked_at")
+        report.last_update_utc = worker_run.get("finished_at") if worker_run.get("state") == "complete" else None
+        report.errors = []
+        if worker_run.get("state") in {"failed", "incomplete", "unavailable", "not_started"}:
+            report.warnings.append("The coordinated NBA worker needs attention.")
 
     if pending_rows is not None:
         (report.pending_total, report.pending_overdue,
@@ -166,19 +188,23 @@ def build_report(root, today, results_attrs=None, pending_rows=None,
 
 def _add_warnings(report):
     today = report.today
-    if report.player_latest is None:
+    if not report.per_player_verification and report.player_latest is None:
         report.warnings.append(
             "The date of the latest player statistics could not be "
             "determined, so player analysis may be out of date.")
-    elif _days(today, report.player_latest) >= PLAYER_STALE_DAYS:
+    elif report.player_latest is not None and _days(today, report.player_latest) >= PLAYER_STALE_DAYS:
         report.warnings.append(
-            f"Player statistics are outdated: the latest game is "
+            f"The newest cached player game is "
             f"{report.player_latest:%b} {report.player_latest.day}, "
             f"{report.player_latest.year} ({_days(today, report.player_latest)} "
-            "days ago). Player analysis does not include newer games.")
+            "days ago). Player statistics may be out of date.")
 
-    through = report.results_confirmed_through or report.results_latest
-    if through is None:
+    through = report.results_confirmed_through
+    if not report.durable_reconciliation:
+        through = through or report.results_latest
+    if through is None and report.durable_reconciliation:
+        report.warnings.append("Reconciliation is still verifying the first day of game results.")
+    elif through is None:
         report.warnings.append(
             "The date of the latest completed game results could not be "
             "determined, so predictions and their results may be out of date.")
@@ -225,7 +251,11 @@ def render_freshness(report):
     label = "Data freshness" + (" (needs attention)" if report.outdated else "")
     with st.expander(label, expanded=False):
         first, second = st.columns(2)
-        first.metric("Player statistics through", _fmt_date(report.player_latest))
+        first.metric(
+            "Player statistics through",
+            "Per player" if report.per_player_verification else _fmt_date(report.player_latest),
+            help="Select a player to see their verified coverage." if report.per_player_verification else None,
+        )
         second.metric("Game results through", _fmt_date(report.results_latest),
                       help="The newest completed game the app has results for.")
         third, fourth = st.columns(2)

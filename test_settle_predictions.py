@@ -234,6 +234,8 @@ class FakeConnection:
 
     def execute(self, sql, params=()):
         self.statements.append((" ".join(sql.split()), params))
+        if "to_regclass('public.nba_schedule_readiness')" in sql:
+            return FakeResult([{"allowed": True}])
         if sql.lstrip().upper().startswith("SELECT"):
             return FakeResult(self.pending)
         if params[2] in self.reject:

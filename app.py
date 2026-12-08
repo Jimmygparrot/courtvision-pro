@@ -3,7 +3,10 @@ import logging
 from nba_defense import get_defense_factors
 import streamlit as st
 import pandas as pd
-from nba_stats import get_player_id, get_player_games
+from nba_stats import (
+    get_player_games, player_stats_verified, prepare_player_directory,
+    validate_player_games,
+)
 import plotly.express as px
 from datetime import datetime, timedelta, timezone
 
@@ -74,7 +77,12 @@ def courtvision_login():
 courtvision_login()
 
 # Load NBA player and team directory
-nba_players = pd.read_csv("nba_players_teams.csv")
+try:
+    nba_players = prepare_player_directory(pd.read_csv("nba_players_teams.csv"))
+except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as error:
+    logger.error("Player directory could not be loaded: %s", error)
+    st.error("Player directory is unavailable or invalid.")
+    st.stop()
 
 team_names = sorted(
     nba_players["team_name"].dropna().unique()
@@ -126,12 +134,19 @@ def cached_pending_predictions():
 
 
 def show_freshness(results_attrs=None):
+    from verified_player_stats import enabled
+    from prediction_dashboard import coordinated_health
+    from slate_ingestion import coordinated_enabled
+
+    per_player = enabled()
     report = freshness.build_report(
         APP_ROOT,
         datetime.now(freshness.EASTERN).date(),
         results_attrs=results_attrs,
         pending_rows=cached_pending_predictions(),
-        player_latest=cached_player_latest(),
+        player_latest=None if per_player else cached_player_latest(),
+        per_player_verification=per_player,
+        worker_run=coordinated_health() if coordinated_enabled() else None,
     )
     freshness.render_freshness(report)
 
@@ -145,6 +160,15 @@ dashboard_view = st.segmented_control(
     wrap=True,
 )
 
+from automatic_predictions import enabled as automatic_predictions_enabled
+from slate_ingestion import coordinated_enabled
+
+if dashboard_view == "Game winners" and (automatic_predictions_enabled() or coordinated_enabled()):
+    from prediction_dashboard import render_winners
+
+    render_winners()
+    st.stop()
+
 if dashboard_view in {"Game winners", "Prediction history"}:
     from nba_predictions import (
         EASTERN,
@@ -155,6 +179,7 @@ if dashboard_view in {"Game winners", "Prediction history"}:
         load_current_season_team_games,
         load_previous_season_team_games,
         load_todays_matchups,
+        _valid_matchup,
         prediction_accuracy,
         read_prediction_history,
         save_prediction_snapshots,
@@ -165,7 +190,7 @@ if dashboard_view in {"Game winners", "Prediction history"}:
 
     today = datetime.now(EASTERN).date()
 
-    @st.cache_data(ttl=900, max_entries=4, show_spinner=False)
+    @st.cache_data(ttl=30, max_entries=4, show_spinner=False)
     def cached_todays_matchups(game_date):
         return load_todays_matchups(game_date)
 
@@ -186,7 +211,13 @@ if dashboard_view in {"Game winners", "Prediction history"}:
                 f"({type(error).__name__}).",
             )
 
-    show_freshness(cached_team_game_logs()[0].attrs)
+    if automatic_predictions_enabled() or coordinated_enabled():
+        from prediction_dashboard import render_health
+
+        show_freshness()
+        render_health()
+    else:
+        show_freshness(cached_team_game_logs()[0].attrs)
 
     if dashboard_view == "Game winners":
         tomorrow = today + timedelta(days=1)
@@ -222,6 +253,13 @@ if dashboard_view in {"Game winners", "Prediction history"}:
         )
         if schedule_warning:
             st.warning(schedule_warning)
+        if not games_for_day.empty and any(
+            not _valid_matchup(game) for _, game in games_for_day.iterrows()
+        ):
+            st.warning(
+                "Some matchups have teams to be determined; predictions "
+                "are withheld until both teams are known."
+            )
         if (
             not games_for_day.empty
             and games_for_day.loc[
@@ -379,7 +417,7 @@ if dashboard_view in {"Game winners", "Prediction history"}:
             })
 
         if fresh_predictions.empty:
-            if not is_today and games_for_day.empty:
+            if not is_today and games_for_day.empty and schedule_source != "unavailable":
                 st.info("No NBA games are scheduled for tomorrow.")
             elif saved_predictions.empty:
                 st.info(
@@ -481,19 +519,19 @@ if dashboard_view in {"Game winners", "Prediction history"}:
         st.stop()
 
     st.subheader("Prediction history")
-    if st.button(
-        "Refresh completed-game results",
-        key="cv_refresh_prediction_history",
-        icon=":material/refresh:",
-    ):
-        cached_team_game_logs.clear()
-        st.rerun()
-    current_results, results_warning = cached_team_game_logs()
-    if results_warning:
-        st.warning(results_warning)
-    actual_results = extract_completed_results(current_results)
     try:
-        update_prediction_results(actual_results)
+        if not (automatic_predictions_enabled() or coordinated_enabled()):
+            if st.button(
+                "Refresh completed-game results",
+                key="cv_refresh_prediction_history",
+                icon=":material/refresh:",
+            ):
+                cached_team_game_logs.clear()
+                st.rerun()
+            current_results, results_warning = cached_team_game_logs()
+            if results_warning:
+                st.warning(results_warning)
+            update_prediction_results(extract_completed_results(current_results))
         history = read_prediction_history()
     except HistoryUnavailable as error:
         st.error(
@@ -521,6 +559,11 @@ if dashboard_view in {"Game winners", "Prediction history"}:
                 border=True,
             )
         results = history.copy()
+        if "settlement_status" not in results:
+            results["settlement_status"] = results["actual_winner"].notna().map(
+                {True: "settled", False: "unresolved"}
+            )
+        results["Status"] = results["settlement_status"].str.capitalize()
         results["Actual winner"] = results.apply(
             lambda row: (
                 row["home_team"]
@@ -528,15 +571,16 @@ if dashboard_view in {"Game winners", "Prediction history"}:
                 and str(row["actual_winner"]) == str(row["home_team_id"])
                 else row["away_team"]
                 if pd.notna(row["actual_winner"])
-                else "Pending"
+                else ""
             ),
             axis=1,
         )
+        results.loc[results["settlement_status"].ne("settled"), "Actual winner"] = ""
         results["Correct"] = results.apply(
             lambda row: (
                 "Yes" if row["predicted_winner"] == row["Actual winner"]
                 else "No"
-            ) if row["Actual winner"] != "Pending" else "Pending",
+            ) if row["settlement_status"] == "settled" else "",
             axis=1,
         )
         results = results.rename(columns={
@@ -563,6 +607,7 @@ if dashboard_view in {"Game winners", "Prediction history"}:
             "Away",
             "Home",
             "Predicted winner",
+            "Status",
             "Actual winner",
             "Correct",
             "Home win probability",
@@ -593,15 +638,22 @@ show_freshness()
 st.sidebar.header("Player Analysis")
 
 def load_recent_20_games(player_id, force_refresh=False):
+    from nba_stats import CURRENT_SEASON
+    from verified_player_stats import enabled
+
+    if enabled():
+        return get_player_games(player_id, season=CURRENT_SEASON, force_refresh=force_refresh)
+
     frames = []
     refresh_errors = []
+    verified_at = None
 
     for season in ["2026-27", "2025-26"]:
-        if frames:
-            from nba_stats import read_cached_games
-            if read_cached_games(player_id, season) is None:
-                break
         try:
+            if frames:
+                from nba_stats import read_cached_games
+                if read_cached_games(player_id, season) is None:
+                    break
             games = get_player_games(
                 player_id,
                 season=season,
@@ -628,7 +680,10 @@ def load_recent_20_games(player_id, force_refresh=False):
             break
         if games.attrs.get("refresh_error"):
             refresh_errors.append(games.attrs["refresh_error"])
+        if season == "2026-27":
+            verified_at = games.attrs.get("verified_at")
         if games is not None and not games.empty:
+            validate_player_games(games, player_id)
             frames.append(games)
 
         if frames:
@@ -649,7 +704,7 @@ def load_recent_20_games(player_id, force_refresh=False):
 
     if "GAME_DATE" in combined.columns:
         combined["GAME_DATE"] = pd.to_datetime(
-            combined["GAME_DATE"], errors="coerce"
+            combined["GAME_DATE"], format="mixed", errors="coerce"
         )
         combined = combined.sort_values(
             "GAME_DATE",
@@ -668,6 +723,7 @@ def load_recent_20_games(player_id, force_refresh=False):
     combined.attrs["refresh_error"] = (
         " ".join(dict.fromkeys(refresh_errors)) if refresh_errors else None
     )
+    combined.attrs["verified_at"] = verified_at
     return combined
 
 
@@ -684,15 +740,29 @@ else:
         nba_players["team_name"] == selected_team
     ]
 
-player_names = sorted(
-    filtered_players["full_name"].dropna().unique()
-)
-
-player = st.sidebar.selectbox(
+player_names = dict(zip(filtered_players["id"], filtered_players["full_name"]))
+name_counts = filtered_players["full_name"].value_counts()
+player_ids = sorted(player_names, key=lambda player_id: (
+    player_names[player_id].casefold(), player_id
+))
+player_id = st.sidebar.selectbox(
     "Select Player",
-    player_names,
-    key="cv_player_select"
+    player_ids,
+    format_func=lambda player_id: (
+        f"{player_names[player_id]} (ID {player_id})"
+        if name_counts[player_names[player_id]] > 1 else player_names[player_id]
+    ),
+    key="cv_player_id_select"
 )
+if player_id is None:
+    st.sidebar.warning("No players with valid names and IDs are available.")
+    st.stop()
+player = player_names[player_id]
+if automatic_predictions_enabled():
+    from prediction_dashboard import render_health, render_player
+
+    render_health()
+    render_player(int(player_id))
 
 stat = st.sidebar.selectbox(
     "Select Statistic",
@@ -705,8 +775,7 @@ stat = st.sidebar.selectbox(
 )
 
 # Requests are explicit so a slow statistics endpoint cannot block page startup.
-player_id = get_player_id(player)
-selection_key = (player, stat)
+selection_key = (player_id, stat)
 if st.session_state.get("cv_analysis_selection") != selection_key:
     st.session_state["cv_live_results"] = []
     st.session_state["cv_selected_event"] = None
@@ -721,7 +790,7 @@ if st.sidebar.button("Load Player Statistics", key="cv_load_statistics"):
             with st.spinner(f"Loading recent NBA games for {player}..."):
                 loaded_games = load_recent_20_games(
                     player_id,
-                    force_refresh=False,
+                    force_refresh=True,
                 )
             if loaded_games is not None:
                 st.session_state[f"cv_games_{player_id}"] = loaded_games
@@ -738,11 +807,14 @@ if st.sidebar.button("Load Player Statistics", key="cv_load_statistics"):
                 checked_at.isoformat()
             )
 
-@st.fragment(run_every="15m")
+@st.fragment(run_every="5m")
 def refresh_loaded_player_stats(selected_player_id):
     games_key = f"cv_games_{selected_player_id}"
     previous_games = st.session_state.get(games_key)
-    if previous_games is None:
+    previous_error = st.session_state.get(
+        f"cv_games_refresh_error_{selected_player_id}"
+    )
+    if previous_games is None and not previous_error:
         return
 
     checked_value = st.session_state.get(
@@ -752,12 +824,13 @@ def refresh_loaded_player_stats(selected_player_id):
         datetime.fromisoformat(checked_value)
         if checked_value else datetime.min.replace(tzinfo=timezone.utc)
     )
-    if datetime.now(timezone.utc) - checked_at < timedelta(minutes=15):
+    canonical = previous_games is not None and previous_games.attrs.get("verification_backend") == "postgres"
+    retry_minutes = 5 if previous_error or canonical else 15
+    if (
+        datetime.now(timezone.utc) - checked_at < timedelta(minutes=retry_minutes)
+        and (previous_error or player_stats_verified(previous_games))
+    ):
         return
-
-    previous_error = st.session_state.get(
-        f"cv_games_refresh_error_{selected_player_id}"
-    )
     try:
         refreshed_games = load_recent_20_games(selected_player_id)
         if refreshed_games is not None:
@@ -767,7 +840,10 @@ def refresh_loaded_player_stats(selected_player_id):
                 f"cv_games_refresh_error_{selected_player_id}"
             ] = current_error
         else:
-            current_error = previous_error
+            current_error = "No recent games found for this player."
+            st.session_state[
+                f"cv_games_refresh_error_{selected_player_id}"
+            ] = current_error
     except RuntimeError as error:
         current_error = str(error)
         st.session_state[
@@ -781,46 +857,80 @@ def refresh_loaded_player_stats(selected_player_id):
     current_games = st.session_state.get(games_key)
     if (
         previous_error != current_error
-        or current_games is None
-        or not previous_games.equals(current_games)
+        or (previous_games is None) != (current_games is None)
+        or (previous_games is not None and current_games is not None
+            and not previous_games.equals(current_games))
+        or (previous_games.attrs.get("verified_at") if previous_games is not None else None) != (
+            current_games.attrs.get("verified_at") if current_games is not None else None
+        )
     ):
         st.rerun()
 
+
+games_key = f"cv_games_{player_id}"
+saved_games = st.session_state.get(games_key)
+if saved_games is not None:
+    try:
+        validate_player_games(saved_games, player_id)
+    except RuntimeError as error:
+        del st.session_state[games_key]
+        st.sidebar.warning(str(error))
 
 if player_id is not None:
     refresh_loaded_player_stats(player_id)
 
 # Reuse the latest successful baseline between refresh checks.
-games = st.session_state.get(f"cv_games_{player_id}")
-if games is not None:
-    games = games.copy()
-statistics_available = games is not None and not games.empty
+saved_games = st.session_state.get(f"cv_games_{player_id}")
 refresh_error = (
     st.session_state.get(f"cv_games_refresh_error_{player_id}")
     if player_id is not None else None
 )
 if refresh_error:
     st.sidebar.warning(refresh_error)
+verified = player_stats_verified(saved_games) and not refresh_error
+games = saved_games.copy() if verified else None
+statistics_available = games is not None and not games.empty
+if saved_games is not None:
+    last_verified = saved_games.attrs.get("verified_at")
+    st.sidebar.caption(
+        "Last successful player refresh: "
+        + (freshness._fmt_utc(last_verified) if last_verified else "Not recorded yet")
+    )
+    if saved_games.attrs.get("verification_backend") == "postgres":
+        through = saved_games.attrs.get("coverage_through") or "Not yet confirmed"
+        missing = saved_games.attrs.get("missing_boxes", 0)
+        expected = saved_games.attrs.get("expected_boxes", 0)
+        st.sidebar.caption(f"Coverage through {through} | {expected - missing}/{expected} final boxes verified")
+        sources = saved_games.attrs.get("stats_sources", [])
+        if sources:
+            st.sidebar.caption("Statistics source | " + ", ".join(sources))
+    if not verified:
+        st.sidebar.warning(
+            "Player statistics could not be verified recently; projections "
+            "and automatic EV are withheld until refresh succeeds."
+        )
+        if not saved_games.empty and "GAME_DATE" in saved_games:
+            latest_saved = pd.to_datetime(
+                saved_games["GAME_DATE"], format="mixed", errors="coerce"
+            ).max()
+            if pd.notna(latest_saved):
+                st.sidebar.caption(f"Latest saved game (unverified): {latest_saved:%b %d, %Y}")
 if statistics_available:
     latest_game = pd.to_datetime(
         games["GAME_DATE"], errors="coerce"
     ).max()
 
     if pd.notna(latest_game):
-        st.sidebar.success(f"Latest available game: {latest_game:%b %d, %Y}")
+        st.sidebar.success(f"Latest verified game: {latest_game:%b %d, %Y}")
         st.sidebar.caption(
             f"Games in projection sample: {min(len(games), 20)}"
         )
-estimated_minutes = 35
-if statistics_available:
-    recent_minutes = pd.to_numeric(games["MIN"].head(10), errors="coerce").dropna()
-    if not recent_minutes.empty:
-        estimated_minutes = round(recent_minutes.mean())
-else:
+from player_projection import estimated_minutes as default_projected_minutes, project
+
+estimated_minutes = default_projected_minutes(games)
+if not statistics_available:
     st.info("Select a player, then choose Load Player Statistics in the sidebar. "
             "Live odds and manual odds can be used independently below.")
-
-estimated_minutes = max(15, min(48, estimated_minutes))
 
 minutes = st.sidebar.slider(
     "Projected Minutes",
@@ -830,78 +940,55 @@ minutes = st.sidebar.slider(
     key=f"minutes_{player}_{estimated_minutes}"
 )
 
-# Only real downloaded statistics are used for projections.
-points, rebounds, assists = 0.0, 0.0, 0.0
-if statistics_available:
-    points = games["PTS"].head(20).mean()
-    rebounds = games["REB"].head(20).mean()
-    assists = games["AST"].head(20).mean()
-
-# Adjust statistics using actual historical playing time
-historical_minutes = 35.0
-
-if player_id is not None and games is not None and not games.empty:
-    recent_games = games.head(20)
-
-    valid_minutes = pd.to_numeric(
-        recent_games["MIN"],
-        errors="coerce"
-    )
-
-    valid_minutes = valid_minutes[
-        valid_minutes > 0
-    ]
-
-    if not valid_minutes.empty:
-        historical_minutes = float(valid_minutes.mean())
-
-factor = minutes / historical_minutes
-
-projected_points = points * factor
-projected_rebounds = rebounds * factor
-projected_assists = assists * factor
-
-projected_pra = (
-    projected_points
-    + projected_rebounds
-    + projected_assists
-)
+projection = project(games, minutes)
+projected_points = projection["points"]
+projected_rebounds = projection["rebounds"]
+projected_assists = projection["assists"]
+projected_pra = projection["pra"]
 
 
 # Upcoming matchup from the locally saved NBA schedule
+from nba_predictions import _game_status, _read_saved_schedule, _schedule_team_name
+
+
 @st.cache_data(ttl=900, max_entries=1)
 def load_nba_schedule():
-    return pd.read_csv("data/nba_schedule_2026-27.csv")
+    return _read_saved_schedule("data/nba_schedule_2026-27.csv")
 
 st.subheader("🏀 Upcoming Matchup")
 
 schedule = load_nba_schedule()
-player_rows = nba_players[nba_players["full_name"] == player]
+player_rows = nba_players[nba_players["id"] == player_id]
 next_game = None
 
 if not player_rows.empty:
     player_team = player_rows.iloc[0]["team_name"]
 
     schedule = schedule.copy()
-    schedule["gameDateTimeUTC"] = pd.to_datetime(
-        schedule["gameDateTimeUTC"], utc=True
-    )
+    schedule["gameDateTimeUTC"] = schedule["tipoff_utc"]
 
-    schedule["home_team"] = (
-        schedule["homeTeam_teamCity"] + " " +
-        schedule["homeTeam_teamName"]
-    )
-    schedule["away_team"] = (
-        schedule["awayTeam_teamCity"] + " " +
-        schedule["awayTeam_teamName"]
-    )
+    schedule["home_team"] = [
+        _schedule_team_name(team_id, city, name)
+        for team_id, city, name in zip(
+            schedule["homeTeam_teamId"], schedule["homeTeam_teamCity"],
+            schedule["homeTeam_teamName"],
+        )
+    ]
+    schedule["away_team"] = [
+        _schedule_team_name(team_id, city, name)
+        for team_id, city, name in zip(
+            schedule["awayTeam_teamId"], schedule["awayTeam_teamCity"],
+            schedule["awayTeam_teamName"],
+        )
+    ]
 
     upcoming = schedule[
         (
             (schedule["home_team"] == player_team) |
             (schedule["away_team"] == player_team)
         ) &
-        (schedule["gameDateTimeUTC"] > pd.Timestamp.now(tz="UTC"))
+        (schedule["gameDateTimeUTC"] > pd.Timestamp.now(tz="UTC")) &
+        (schedule["gameStatus"].map(_game_status) == "scheduled")
     ].sort_values("gameDateTimeUTC")
 
     if not upcoming.empty:
@@ -1249,12 +1336,12 @@ from live_odds import find_team_event
 
 # Identify the selected player's team
 player_rows = nba_players[
-    nba_players["full_name"] == player
+    nba_players["id"] == player_id
 ]
 
 player_team = (
     player_rows.iloc[0]["team_name"]
-    if not player_rows.empty
+    if not player_rows.empty and isinstance(player_rows.iloc[0]["team_name"], str)
     else None
 )
 
@@ -1569,11 +1656,7 @@ if "cv_live_results" in st.session_state:
     if player_markets:
         from scipy.stats import norm
 
-        auto_player_id = get_player_id(player)
-        auto_games = (
-            st.session_state.get(f"cv_games_{auto_player_id}")
-            if auto_player_id is not None else None
-        )
+        auto_games = games
 
         stat_column = {
             "Points": "PTS",
@@ -1718,8 +1801,7 @@ cv_market = st.number_input(
     key=f"ev_market_{player}_{stat}"
 )
 
-cv_player_id = get_player_id(player)
-cv_games = st.session_state.get(f"cv_games_{cv_player_id}")
+cv_games = games
 
 if cv_games is None or len(cv_games) < 20:
     cv_count = 0 if cv_games is None else len(cv_games)

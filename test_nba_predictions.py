@@ -59,9 +59,9 @@ def schedule_rows():
             "game_id": "game-1",
             "game_date": "2026-11-18",
             "tipoff_utc": "2026-11-18T23:00:00Z",
-            "home_team_id": "1",
+            "home_team_id": "1610612738",
             "home_team": "Home",
-            "away_team_id": "2",
+            "away_team_id": "1610612752",
             "away_team": "Away",
             "status": "scheduled",
         },
@@ -283,14 +283,14 @@ def test_rejected_snapshot_and_api_timeout_are_logged(
 
 def test_pregame_model_uses_only_prior_date_records():
     current = pd.DataFrame([
-        {"TEAM_ID": 1, "GAME_DATE": "NOV 17, 2026", "WL": "W"},
-        {"TEAM_ID": 1, "GAME_DATE": "NOV 18, 2026", "WL": "L"},
-        {"TEAM_ID": 2, "GAME_DATE": "NOV 17, 2026", "WL": "L"},
-        {"TEAM_ID": 2, "GAME_DATE": "NOV 18, 2026", "WL": "W"},
+        {"TEAM_ID": 1610612738, "GAME_DATE": "NOV 17, 2026", "WL": "W"},
+        {"TEAM_ID": 1610612738, "GAME_DATE": "NOV 18, 2026", "WL": "L"},
+        {"TEAM_ID": 1610612752, "GAME_DATE": "NOV 17, 2026", "WL": "L"},
+        {"TEAM_ID": 1610612752, "GAME_DATE": "NOV 18, 2026", "WL": "W"},
     ])
     previous = pd.DataFrame([
-        {"TEAM_ID": 1, "GAME_DATE": "APR 10, 2026", "WL": "L"},
-        {"TEAM_ID": 2, "GAME_DATE": "APR 10, 2026", "WL": "W"},
+        {"TEAM_ID": 1610612738, "GAME_DATE": "APR 10, 2026", "WL": "L"},
+        {"TEAM_ID": 1610612752, "GAME_DATE": "APR 10, 2026", "WL": "W"},
     ])
 
     predictions = build_pregame_predictions(
@@ -335,13 +335,13 @@ def test_history_is_immutable_and_results_only_update_outcomes(tmp_path):
     completed = pd.DataFrame([
         {
             "GAME_ID": "game-1",
-            "TEAM_ID": "1",
+            "TEAM_ID": "1610612738",
             "WL": "L",
             "MATCHUP": "Home vs. Away",
         },
         {
             "GAME_ID": "game-1",
-            "TEAM_ID": "2",
+            "TEAM_ID": "1610612752",
             "WL": "W",
             "MATCHUP": "Away @ Home",
         },
@@ -353,7 +353,7 @@ def test_history_is_immutable_and_results_only_update_outcomes(tmp_path):
         },
     ])
     actuals = extract_completed_results(completed)
-    assert actuals == {"game-1": "2"}
+    assert actuals == {"game-1": "1610612752"}
     assert update_prediction_results(actuals, history_path) == 1
 
     history = read_prediction_history(history_path)
@@ -361,7 +361,7 @@ def test_history_is_immutable_and_results_only_update_outcomes(tmp_path):
         "predicted_winner"
     ]
     assert history.iloc[0]["created_at"] == prediction.iloc[0]["created_at"]
-    assert history.iloc[0]["actual_winner"] == "2"
+    assert history.iloc[0]["actual_winner"] == "1610612752"
     assert prediction_accuracy(history) == (1, 0.0)
 
 
@@ -379,15 +379,128 @@ def test_started_or_completed_games_are_not_saved(tmp_path):
     ) == 1
 
 
+def test_seven_placeholder_games_are_tbd_and_cannot_be_predicted(tmp_path):
+    path = tmp_path / "schedule.csv"
+    date = "2026-12-04"
+    path.write_text(
+        "gameId,gameDateTimeUTC,gameStatus,homeTeam_teamId,homeTeam_teamCity,"
+        "homeTeam_teamName,awayTeam_teamId,awayTeam_teamCity,awayTeam_teamName\n"
+        + "".join(f"00226012{i:02d},{date}T05:00:00Z,1,0,,,0,,\n" for i in range(1, 8)),
+        encoding="utf-8",
+    )
+    placeholders = _local_schedule(path, date)
+    assert len(placeholders) == 7
+    assert placeholders["home_team"].eq("TBD").all()
+    assert placeholders["away_team"].eq("TBD").all()
+    assert build_pregame_predictions(
+        placeholders, pd.DataFrame(), pd.DataFrame(),
+        now=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    ).empty
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("home_team_id", "0"), ("away_team_id", "9999999999"),
+    ("home_team_id", None), ("away_team_id", "1610612738"),
+    ("home_team", None), ("away_team", "NaN NaN"),
+    ("home_team", ""), ("away_team", "TBD"),
+])
+def test_invalid_matchup_is_neither_predicted_nor_persisted(field, value, tmp_path):
+    game = schedule_rows().iloc[[0]]
+    prediction = build_pregame_predictions(game, pd.DataFrame(), pd.DataFrame(), now=NOW)
+    invalid_game = game.copy()
+    invalid_game.loc[invalid_game.index[0], field] = value
+    assert build_pregame_predictions(
+        invalid_game, pd.DataFrame(), pd.DataFrame(), now=NOW
+    ).empty
+    prediction.loc[prediction.index[0], field] = value
+    path = tmp_path / "history.sqlite3"
+    assert save_prediction_snapshots(prediction, path) == 0
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("winner", ["NaN NaN", None, pd.NA])
+def test_invalid_winner_does_not_block_valid_prediction(winner, tmp_path):
+    prediction = build_pregame_predictions(
+        schedule_rows().iloc[[0]], pd.DataFrame(), pd.DataFrame(), now=NOW
+    )
+    invalid = prediction.copy()
+    invalid["game_id"] = "invalid"
+    invalid["predicted_winner"] = winner
+    path = tmp_path / "history.sqlite3"
+    assert save_prediction_snapshots(pd.concat([invalid, prediction]), path) == 1
+    assert read_prediction_history(path)["game_id"].tolist() == ["game-1"]
+
+
+def test_postgres_save_filters_invalid_and_preserves_known_final_guard(monkeypatch):
+    import db
+
+    calls = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def transaction(self):
+            return self
+
+        def execute(self, sql, params=()):
+            if "to_regclass" in sql:
+                return type("Result", (), {"fetchone": lambda self: {"allowed": True}})()
+            calls.append(params)
+            return type("Result", (), {"rowcount": 1})()
+
+    monkeypatch.setattr(db, "connect", lambda: Connection())
+    valid = build_pregame_predictions(
+        schedule_rows().iloc[[0]], pd.DataFrame(), pd.DataFrame(), now=NOW
+    )
+    invalid = valid.copy()
+    invalid["game_id"] = "invalid"
+    invalid["home_team_id"] = "0"
+    final = valid.copy()
+    final["game_id"] = "22600002"
+    assert save_prediction_snapshots(
+        pd.concat([valid, invalid, final]), exclude_game_ids={"0022600002"}
+    ) == 1
+    assert [row[0] for row in calls] == ["game-1"]
+
+    bad_params = list(calls[0])
+    bad_params[4] = "NaN NaN"
+    assert db.save_predictions([tuple(bad_params)]) == 0
+    assert len(calls) == 1
+
+
+def test_scoreboard_unassigned_teams_are_tbd_without_predictions(monkeypatch, tmp_path):
+    class FakeScoreboard:
+        def __init__(self, **kwargs):
+            self.game_header = self
+
+        def get_data_frame(self):
+            return pd.DataFrame([{
+                "gameId": "0022601201", "gameCode": "20261204/TBDTBD",
+                "gameStatus": 1, "gameTimeUTC": "2026-12-05T00:00:00Z",
+            }])
+
+    monkeypatch.setattr("nba_api.stats.endpoints.scoreboardv3.ScoreboardV3", FakeScoreboard)
+    games = _scoreboard_schedule("2026-12-04", tmp_path / "missing.csv")
+    assert games.iloc[0]["home_team"] == "TBD"
+    assert games.iloc[0]["away_team"] == "TBD"
+    assert build_pregame_predictions(
+        games, pd.DataFrame(), pd.DataFrame(), now=NOW
+    ).empty
+
+
 def _saved_schedule(path, utc_times):
     pd.DataFrame([{
         "gameId": f"fixture-{index}",
         "gameDateTimeUTC": tipoff,
         "gameStatus": 1,
-        "homeTeam_teamId": 1,
+        "homeTeam_teamId": 1610612738,
         "homeTeam_teamCity": "Boston",
         "homeTeam_teamName": "Celtics",
-        "awayTeam_teamId": 2,
+        "awayTeam_teamId": 1610612752,
         "awayTeam_teamCity": "New York",
         "awayTeam_teamName": "Knicks",
     } for index, tipoff in enumerate(utc_times)]).to_csv(path, index=False)
@@ -418,19 +531,19 @@ def test_saved_schedule_date_with_games_skips_scoreboard(monkeypatch, tmp_path):
     assert calls == []
 
 
-def test_saved_schedule_off_day_is_authoritative_without_scoreboard(
+def test_missing_date_inside_saved_schedule_requires_scoreboard(
     monkeypatch, tmp_path
 ):
     path = tmp_path / "schedule.csv"
     _saved_schedule(path, ["2026-11-25T23:00:00Z", "2026-11-28T00:00:00Z"])
-    calls = _scoreboard_spy(monkeypatch, error=TimeoutError("down"))
+    calls = _scoreboard_spy(monkeypatch)
 
     # 2026-11-28T00:00Z is 7 PM ET on the 27th, so the 26th has no games.
     games, source, warning = load_todays_matchups("2026-11-26", path)
 
     assert games.empty
-    assert (source, warning) == ("saved schedule", None)
-    assert calls == []
+    assert (source, warning) == ("NBA scoreboard", None)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("game_date", ["2026-11-17", "2026-11-28"])
@@ -471,6 +584,127 @@ def test_missing_saved_schedule_still_uses_scoreboard(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
+def _live_game(game_id="22601234", status=1, tipoff="2026-12-07T00:30:00Z"):
+    return {
+        "gameId": game_id, "gameTimeUTC": tipoff, "gameStatus": status,
+        "homeTeam": {"teamId": 1610612738, "score": 99},
+        "awayTeam": {"teamId": 1610612752, "score": 98},
+    }
+
+
+def test_today_live_scoreboard_finds_games_missing_inside_saved_span(monkeypatch, tmp_path):
+    import todays_schedule
+
+    path = tmp_path / "schedule.csv"
+    _saved_schedule(path, ["2026-12-05T00:00:00Z", "2026-12-09T00:00:00Z"])
+    monkeypatch.setattr(nba_predictions, "_today_eastern", lambda: date(2026, 12, 6))
+    monkeypatch.setattr(
+        todays_schedule, "cached_live_scoreboard",
+        lambda key: {"games": {"0022601234": _live_game()}},
+    )
+    games, source, warning = load_todays_matchups("2026-12-06", path)
+    game = games.iloc[0]
+    assert (source, warning) == ("NBA scoreboard", None)
+    assert (game["game_id"], game["game_date"]) == ("0022601234", "2026-12-06")
+    assert game["tipoff_utc"] == pd.Timestamp("2026-12-07T00:30:00Z")
+    assert (game["home_team_id"], game["home_team"]) == ("1610612738", "Boston Celtics")
+    assert (game["away_team_id"], game["away_team"]) == ("1610612752", "New York Knicks")
+    assert game["status"] == "scheduled"
+    assert len(build_pregame_predictions(
+        games, pd.DataFrame(), pd.DataFrame(),
+        now=datetime(2026, 12, 6, 18, tzinfo=timezone.utc),
+    )) == 1
+
+
+def test_today_live_board_includes_all_seven_when_saved_date_is_incomplete(monkeypatch, tmp_path):
+    import nba_api.live.nba.endpoints.scoreboard as scoreboard
+    import todays_schedule
+
+    path = tmp_path / "schedule.csv"
+    _saved_schedule(path, ["2026-12-07T00:30:00Z"])
+    monkeypatch.setattr(nba_predictions, "_today_eastern", lambda: date(2026, 12, 6))
+    payload = [_live_game(str(22601230 + index)) for index in range(7)]
+
+    class Fake:
+        def __init__(self, timeout):
+            assert timeout == 10
+
+        def get_dict(self):
+            return {"scoreboard": {"gameDate": "2026-12-06", "games": payload}}
+
+    monkeypatch.setattr(scoreboard, "ScoreBoard", Fake)
+    todays_schedule.cached_live_scoreboard.clear()
+    try:
+        games, source, warning = load_todays_matchups("2026-12-06", path)
+    finally:
+        todays_schedule.cached_live_scoreboard.clear()
+    assert len(games) == 7
+    assert games["game_id"].tolist() == [str(22601230 + i).zfill(10) for i in range(7)]
+    assert (source, warning) == ("NBA scoreboard", None)
+
+
+@pytest.mark.parametrize("status", [2, 3, None])
+def test_live_started_or_unknown_game_never_predicted(monkeypatch, tmp_path, status):
+    import todays_schedule
+
+    monkeypatch.setattr(nba_predictions, "_today_eastern", lambda: date(2026, 12, 6))
+    monkeypatch.setattr(
+        todays_schedule, "cached_live_scoreboard",
+        lambda key: {"games": {"0022601234": _live_game(status=status)}},
+    )
+    games, _, _ = load_todays_matchups("2026-12-06", tmp_path / "missing.csv")
+    assert build_pregame_predictions(
+        games, pd.DataFrame(), pd.DataFrame(),
+        now=datetime(2026, 12, 6, 18, tzinfo=timezone.utc),
+    ).empty
+
+
+def test_today_provider_failure_falls_back_without_predicting(monkeypatch, tmp_path):
+    import todays_schedule
+
+    path = tmp_path / "schedule.csv"
+    _saved_schedule(path, ["2026-12-07T00:30:00Z"])
+    monkeypatch.setattr(nba_predictions, "_today_eastern", lambda: date(2026, 12, 6))
+
+    def unavailable(key):
+        raise TimeoutError("down")
+
+    monkeypatch.setattr(todays_schedule, "cached_live_scoreboard", unavailable)
+    games, source, warning = load_todays_matchups("2026-12-06", path)
+    assert source == "saved schedule" and "withheld" in warning
+    assert games.iloc[0]["status"] == "unknown"
+    assert build_pregame_predictions(
+        games, pd.DataFrame(), pd.DataFrame(),
+        now=datetime(2026, 12, 6, 18, tzinfo=timezone.utc),
+    ).empty
+    games, source, warning = load_todays_matchups("2026-12-06", tmp_path / "missing.csv")
+    assert games.empty and source == "unavailable" and "TimeoutError" in warning
+
+
+def test_today_empty_scoreboard_confirms_off_day_or_warns_on_conflict(monkeypatch, tmp_path):
+    import todays_schedule
+
+    path = tmp_path / "schedule.csv"
+    _saved_schedule(path, ["2026-12-05T00:00:00Z", "2026-12-09T00:00:00Z"])
+    monkeypatch.setattr(nba_predictions, "_today_eastern", lambda: date(2026, 12, 6))
+    monkeypatch.setattr(todays_schedule, "cached_live_scoreboard", lambda key: {"games": {}})
+    games, source, warning = load_todays_matchups("2026-12-06", path)
+    assert games.empty and (source, warning) == ("NBA scoreboard", None)
+    _saved_schedule(path, ["2026-12-07T00:30:00Z"])
+    games, source, warning = load_todays_matchups("2026-12-06", path)
+    assert source == "saved schedule" and "withheld" in warning
+    assert games.iloc[0]["status"] == "unknown"
+
+
+def test_known_completed_result_is_never_reconstructed_as_prediction():
+    game = schedule_rows().iloc[[0]].copy()
+    results = pd.DataFrame([
+        {"GAME_ID": "game-1", "TEAM_ID": "1610612738", "WL": "W", "MATCHUP": "BOS vs. NYK"},
+        {"GAME_ID": "game-1", "TEAM_ID": "1610612752", "WL": "L", "MATCHUP": "NYK @ BOS"},
+    ])
+    assert build_pregame_predictions(game, results, pd.DataFrame(), now=NOW).empty
+
+
 def test_pdf_report_is_generated_in_memory_for_letter_page():
     predictions = build_pregame_predictions(
         schedule_rows().iloc[[0]],
@@ -492,10 +726,10 @@ def test_saved_schedule_takes_priority_without_calling_the_scoreboard(
         "gameId": "fixture",
         "gameDateTimeUTC": "2026-11-18T23:00:00Z",
         "gameStatus": 1,
-        "homeTeam_teamId": 1,
+        "homeTeam_teamId": 1610612738,
         "homeTeam_teamCity": "Boston",
         "homeTeam_teamName": "Celtics",
-        "awayTeam_teamId": 2,
+        "awayTeam_teamId": 1610612752,
         "awayTeam_teamCity": "New York",
         "awayTeam_teamName": "Knicks",
     }]).to_csv(schedule_path, index=False)

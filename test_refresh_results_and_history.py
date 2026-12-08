@@ -39,9 +39,13 @@ def _prediction(game_id, home, away, predicted):
 def env(tmp_path):
     db = tmp_path / "history.sqlite3"
     csv = tmp_path / "games.csv"
-    nba.save_prediction_snapshots(_prediction("0022600001", "1", "2", "Home"), db)
-    nba.save_prediction_snapshots(_prediction("0022600002", "3", "4", "Away"), db)
-    _games([("0022600001", 1, 2, True)]).to_csv(csv, index=False)
+    nba.save_prediction_snapshots(
+        _prediction("0022600001", "1610612738", "1610612752", "Home"), db
+    )
+    nba.save_prediction_snapshots(
+        _prediction("0022600002", "1610612744", "1610612763", "Away"), db
+    )
+    _games([("0022600001", 1610612738, 1610612752, True)]).to_csv(csv, index=False)
     return db, csv, tmp_path
 
 
@@ -58,7 +62,7 @@ def test_extract_completed_results_matches_ids_that_lost_leading_zeros(env):
     games = pd.read_csv(csv)
     assert games["GAME_ID"].dtype.kind == "i"
     results = nba.extract_completed_results(games)
-    assert results == {"0022600001": "1"}
+    assert results == {"0022600001": "1610612738"}
     assert nba.update_prediction_results(results, history_path=db) == 1
 
 
@@ -77,7 +81,7 @@ def test_reconcile_resolves_completed_and_preserves_originals(env):
     assert job.reconcile(csv, db) == 1
     after = _rows(db)
     assert before[ORIGINAL].equals(after[ORIGINAL])
-    assert after.loc[0, "actual_winner"] == "1"
+    assert after.loc[0, "actual_winner"] == "1610612738"
     assert pd.isna(after.loc[1, "actual_winner"])  # game not completed stays pending
 
 
@@ -87,11 +91,13 @@ def test_duplicate_run_is_idempotent_and_never_overwrites(env):
     first = _rows(db)
     assert job.reconcile(csv, db) == 0
     # a contradictory later result must not change a resolved row
-    _games([("0022600001", 1, 2, False)]).to_csv(csv, index=False)
+    _games([("0022600001", 1610612738, 1610612752, False)]).to_csv(csv, index=False)
     assert job.reconcile(csv, db) == 0
     assert _rows(db).equals(first)
     assert len(first) == 2  # duplicate saves never add rows
-    assert nba.save_prediction_snapshots(_prediction("0022600001", "1", "2", "Away"), db) == 0
+    assert nba.save_prediction_snapshots(
+        _prediction("0022600001", "1610612738", "1610612752", "Away"), db
+    ) == 0
 
 
 def test_run_success_refreshes_and_reconciles(env, monkeypatch):

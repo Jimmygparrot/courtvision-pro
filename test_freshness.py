@@ -94,6 +94,14 @@ def test_a_current_system_has_no_warnings(tmp_path):
     assert (report.pending_total, report.pending_overdue) == (1, 0)
 
 
+def test_verified_dashboard_uses_player_coverage_instead_of_global_cache_age(tmp_path):
+    report = freshness.build_report(tmp_path, date(2026, 12, 7), player_latest=date(2026, 11, 1),
+                                    per_player_verification=True)
+    assert report.per_player_verification and report.player_latest is None
+    assert not any("player statistics" in message.lower() or "cached player" in message.lower()
+                   for message in report.warnings)
+
+
 def test_outdated_player_statistics_warn_with_the_actual_date(tmp_path):
     report = freshness.build_report(
         tmp_path, TODAY, GOOD_ATTRS, [], player_latest=date(2026, 11, 20))

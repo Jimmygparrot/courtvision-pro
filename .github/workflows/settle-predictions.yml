@@ -43,7 +43,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: settle-predictions
+  group: ${{ vars.COURTVISION_COORDINATED_WORKERS == 'true' && github.workflow || 'courtvision-production-writers' }}
   cancel-in-progress: false
 
 env:
@@ -52,6 +52,7 @@ env:
 
 jobs:
   settle:
+    if: vars.COURTVISION_COORDINATED_WORKERS != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -114,6 +115,17 @@ jobs:
             exit 1
           fi
 
+      - name: Publish canonical games
+        if: vars.COURTVISION_CANONICAL_SETTLEMENT == 'true' && steps.mode.outputs.mode == 'apply'
+        env:
+          COURTVISION_INGEST_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_INGEST_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_INGEST_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_INGEST_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_INGEST_DB_USER: ${{ secrets.COURTVISION_INGEST_DB_USER }}
+          COURTVISION_INGEST_DB_PASSWORD: ${{ secrets.COURTVISION_INGEST_DB_PASSWORD }}
+        run: python scripts/publish_canonical_games.py --apply
+
       - name: Settle predictions
         id: settle
         shell: bash
@@ -127,8 +139,18 @@ jobs:
           MODE: ${{ steps.mode.outputs.mode }}
           SINCE: ${{ steps.mode.outputs.since }}
           DIAGNOSE: ${{ inputs.diagnose }}
+          CANONICAL: ${{ vars.COURTVISION_CANONICAL_SETTLEMENT }}
+          COURTVISION_RECONCILE_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_RECONCILE_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_RECONCILE_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_RECONCILE_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_RECONCILE_DB_USER: ${{ secrets.COURTVISION_RECONCILE_DB_USER }}
+          COURTVISION_RECONCILE_DB_PASSWORD: ${{ secrets.COURTVISION_RECONCILE_DB_PASSWORD }}
         run: |
           args=(--json "$RUNNER_TEMP/settlement.json")
+          if [ "$CANONICAL" = "true" ]; then
+            args+=(--canonical-db)
+          fi
           if [ "$MODE" = "apply" ]; then
             args+=(--apply --write-status)
           fi
@@ -137,7 +159,11 @@ jobs:
           fi
           set +e
           python scripts/settle_predictions.py "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/settlement.txt"
-          code=${PIPESTATUS[0]}
+          pipeline_status=("${PIPESTATUS[@]}")
+          code=${pipeline_status[0]}
+          if [ "${pipeline_status[1]}" != "0" ] && [ "$code" = "0" ]; then
+            code=1
+          fi
           if [ "$code" = "1" ] || [ "$DIAGNOSE" = "true" ]; then
             # Read-only: SELECTs in a read-only session, TLS verification on,
             # no password, connection string or certificate text in the output.
@@ -196,14 +222,15 @@ jobs:
           echo "Could not push after 3 attempts."
           exit 1
 
-      - name: Warn when predictions still lack a result
-        if: always() && steps.settle.outputs.code == '10'
+      - name: Require complete settlement
+        if: always() && steps.settle.outputs.code != '0'
         shell: bash
-        run: echo "::warning::Some predictions older than two days still have no final result; later runs will retry."
-
-      - name: Fail the run on a settlement error
-        if: always() && steps.settle.outputs.code == '1'
-        shell: bash
+        env:
+          SETTLEMENT_CODE: ${{ steps.settle.outputs.code }}
         run: |
-          echo "Settlement failed; the next scheduled run will retry."
+          case "$SETTLEMENT_CODE" in
+            10) echo "::error::Overdue predictions, rejected writes, or incomplete reconciliation coverage are still open." ;;
+            "") echo "::error::Settlement did not produce an exit code." ;;
+            *)  echo "::error::Settlement exited with code $SETTLEMENT_CODE." ;;
+          esac
           exit 1

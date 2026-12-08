@@ -22,8 +22,8 @@ def saved_ids(db):
 
 
 def two_predictions():
-    return pd.concat([_prediction("0022600001", "1", "2", "Home"),
-                      _prediction("0022600002", "3", "4", "Away")],
+    return pd.concat([_prediction("0022600001", "1610612738", "1610612752", "Home"),
+                      _prediction("0022600002", "1610612744", "1610612763", "Away")],
                      ignore_index=True)
 
 

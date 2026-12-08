@@ -1,3 +1,4 @@
+import logging
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -6,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 EASTERN = ZoneInfo("America/New_York")
+logger = logging.getLogger(__name__)
 NO_GAMES_MESSAGE = "No NBA games scheduled today."
 UNAVAILABLE_MESSAGE = (
     "Today's NBA schedule is temporarily unavailable. Please try again later."
@@ -31,10 +33,17 @@ def fetch_schedule_rows(game_date):
 
         games, _source, _warning = load_todays_matchups(game_date)
     except Exception:
+        logger.exception("Schedule lookup failed.")
         return [], True
     if games is None or games.empty:
         # An empty frame with a warning means the lookup itself failed.
         return [], bool(_warning and "could not be loaded" in _warning)
+
+    return _schedule_rows(games), False
+
+
+def _schedule_rows(games):
+    from nba_predictions import _display_team
 
     games = games.assign(
         _tipoff=pd.to_datetime(games["tipoff_utc"], utc=True, errors="coerce")
@@ -42,23 +51,44 @@ def fetch_schedule_rows(game_date):
     rows = [
         {
             "game_id": str(game.get("game_id", "")).zfill(10),
-            "Away": str(game["away_team"]),
-            "Home": str(game["home_team"]),
+            "Away": _display_team(game.get("away_team_id"), game.get("away_team")),
+            "Home": _display_team(game.get("home_team_id"), game.get("home_team")),
             "Tipoff": format_tipoff(game["tipoff_utc"]),
+            "saved_status": game.get("status", ""),
+            "saved_score": game.get("saved_score", ""),
         }
         for _, game in games.iterrows()
     ]
-    return rows, False
+    return rows
 
 
 # Keyed by date so it rolls over at midnight ET; short TTL picks up changes.
 @st.cache_data(ttl=900, show_spinner=False)
+def cached_saved_matchups(date_key):
+    from nba_predictions import CURRENT_SEASON, ROOT, _game_status, _local_schedule
+    from slate_ingestion import coordinated_enabled
+
+    if not coordinated_enabled():
+        return _local_schedule(ROOT / "data" / f"nba_schedule_{CURRENT_SEASON}.csv", date_key)
+    import db
+
+    try:
+        rows, evidence = db.read_schedule_day(datetime.strptime(date_key, "%Y-%m-%d").date())
+    except (db.HistoryUnavailable, db.psycopg.Error):
+        return pd.DataFrame()
+    frame = pd.DataFrame([
+        {**row, "status": _game_status(row["status"]),
+         "saved_score": f"{row['away_score']}-{row['home_score']}" if row["away_score"] is not None
+         and row["home_score"] is not None else ""}
+        for row in rows
+    ])
+    frame.attrs["verified_date"] = bool(evidence and evidence["ready"])
+    return frame
+
+
 def cached_schedule_rows(date_key):
-    rows, error = fetch_schedule_rows(datetime.strptime(date_key, "%Y-%m-%d").date())
-    if error:
-        # Raising prevents caching the failure so the next run retries.
-        raise RuntimeError("schedule unavailable")
-    return rows
+    games = cached_saved_matchups(date_key)
+    return _schedule_rows(games) if not games.empty else []
 
 
 def fetch_live_scoreboard(today):
@@ -67,12 +97,23 @@ def fetch_live_scoreboard(today):
     Raises if the API fails or the board is not for `today` (ET), so stale
     games never appear and failures are never cached.
     """
+    import requests
     from nba_api.live.nba.endpoints.scoreboard import ScoreBoard
 
-    board = ScoreBoard(timeout=10).get_dict()["scoreboard"]
+    from canonical_schedule import fetch_games_page, page_scoreboard
+    from nba_predictions import CURRENT_SEASON
+
+    try:
+        board = ScoreBoard(timeout=10).get_dict()["scoreboard"]
+    except (requests.RequestException, ValueError) as error:
+        logger.info("NBA live feed unavailable, trying NBA games page (%s).", type(error).__name__)
+        return page_scoreboard(fetch_games_page(today), today, CURRENT_SEASON)
     if str(board.get("gameDate")) != today.isoformat():
         raise ValueError("stale scoreboard")
-    return {str(g["gameId"]).zfill(10): g for g in board.get("games", [])}
+    games = board["games"]
+    if not isinstance(games, list):
+        raise ValueError("invalid scoreboard games")
+    return {str(g["gameId"]).zfill(10): g for g in games}
 
 
 # Short TTL dedupes calls across reruns and sessions; key rolls with the ET date.
@@ -88,15 +129,19 @@ def _clock(raw):
 
 
 def game_state(live):
-    """Return 'scheduled', 'live', 'halftime' or 'final'."""
-    status = live.get("gameStatus")
-    if status == 3:
+    """Return 'scheduled', 'live', 'halftime', 'final' or 'unknown'."""
+    from canonical_schedule import status_for
+
+    status = status_for(live)
+    if status in {"postponed", "canceled"}:
+        return status
+    if status == "final":
         return "final"
-    if status == 2:
+    if status == "live":
         if "half" in str(live.get("gameStatusText", "")).lower():
             return "halftime"
         return "live"
-    return "scheduled"
+    return "scheduled" if status == "scheduled" else "unknown"
 
 
 def live_display(live, tipoff_text):
@@ -104,6 +149,10 @@ def live_display(live, tipoff_text):
     state = game_state(live)
     if state == "scheduled":
         return "", tipoff_text
+    if state in {"postponed", "canceled"}:
+        return "", state.capitalize()
+    if state == "unknown":
+        return "", "Status unavailable"
     score = f"{live['awayTeam'].get('score', 0)}-{live['homeTeam'].get('score', 0)}"
     period = int(live.get("period") or 0)
     if state == "final":
@@ -118,7 +167,14 @@ def build_display_rows(rows, live_games):
     out = []
     for row in rows:
         live = live_games.get(row["game_id"])
-        score, status = live_display(live, row["Tipoff"]) if live else ("", row["Tipoff"])
+        if live:
+            score, status = live_display(live, row["Tipoff"])
+        else:
+            status = {
+                "final": "Final", "in_progress": "In progress",
+                "postponed": "Postponed", "canceled": "Canceled", "unknown": "Status unavailable",
+            }.get(row.get("saved_status"), row["Tipoff"])
+            score = row.get("saved_score", "")
         out.append({
             "Away": row["Away"], "Home": row["Home"],
             "Score": score, "Status": status,
@@ -130,25 +186,25 @@ def has_active_games(live_games):
     return any(game_state(g) in {"live", "halftime"} for g in live_games.values())
 
 
-def _live_or_none():
+def _live_or_none(key):
     """Return (live data, warning). Falls back to the last good result."""
-    key = eastern_today().isoformat()
     try:
         data = cached_live_scoreboard(key)
         st.session_state["cv_live_last_good"] = (key, data)
         return data, None
     except Exception:
+        logger.warning("Live scoreboard unavailable.", exc_info=True)
         last = st.session_state.get("cv_live_last_good")
         if last and last[0] == key:
             return last[1], "Live scores are delayed; showing the last update."
         return None, "Live scores are temporarily unavailable."
 
 
-def _render_table(rows):
-    data, warning = _live_or_none()
+def _render_table(rows, data, warning):
     live_games = data["games"] if data else {}
     st.dataframe(
-        build_display_rows(rows, live_games), hide_index=True, width="stretch"
+        build_display_rows(rows, live_games), hide_index=True, width="stretch",
+        alt="Today's NBA games and live scores",
     )
     if warning:
         st.caption(warning)
@@ -163,22 +219,62 @@ def _render_table(rows):
 
 def render_todays_schedule():
     st.subheader("Today's NBA Schedule")
-    try:
-        rows = cached_schedule_rows(eastern_today().isoformat())
-    except Exception:
-        st.info(UNAVAILABLE_MESSAGE)
-        return
-    if not rows:
-        st.write(NO_GAMES_MESSAGE)
-        return
 
-    # Only a fragment reruns each minute, so the prediction model is untouched.
-    was_active = st.session_state.get("cv_live_active", False)
-
+    @st.fragment(run_every=60)
     def body():
-        active = _render_table(rows)
-        st.session_state["cv_live_active"] = active
-        if active != was_active:
-            st.rerun()
+        from nba_predictions import overlay_live_schedule
+        from slate_ingestion import coordinated_enabled
 
-    st.fragment(run_every=60 if was_active else None)(body)()
+        today = eastern_today()
+        data, warning = _live_or_none(today.isoformat())
+        live_games = data["games"] if data else {}
+        if live_games:
+            try:
+                try:
+                    saved = cached_saved_matchups(today.isoformat())
+                except (OSError, KeyError, ValueError):
+                    saved = pd.DataFrame()
+                games = overlay_live_schedule(saved, live_games, today)
+                rows = _schedule_rows(games)
+                from nba_predictions import _game_status
+                from canonical_schedule import status_for
+
+                status_by_id = games.set_index("game_id")["status"]
+                data = {**data, "games": {
+                    key: game for key, game in live_games.items()
+                    if status_by_id.get(key) == _game_status(status_for(game))
+                }}
+            except (KeyError, TypeError, ValueError):
+                logger.exception("Live scoreboard has invalid game data.")
+                data = None
+                warning = "Live scores are temporarily unavailable."
+                rows = []
+        else:
+            rows = []
+        if not rows and coordinated_enabled():
+            saved = cached_saved_matchups(today.isoformat())
+            if saved.empty:
+                st.write(NO_GAMES_MESSAGE if saved.attrs.get("verified_date") else UNAVAILABLE_MESSAGE)
+                return
+            rows = _schedule_rows(saved)
+            if not saved.attrs.get("verified_date"):
+                warning = "The saved date still has unverified schedule coverage."
+        if not rows:
+            try:
+                rows = cached_schedule_rows(today.isoformat())
+            except (OSError, KeyError, ValueError, pd.errors.ParserError,
+                    pd.errors.EmptyDataError):
+                logger.exception("Saved schedule could not be read.")
+                if data is None:
+                    st.info(UNAVAILABLE_MESSAGE)
+                    return
+            if rows and data is not None and not live_games and not warning:
+                warning = "No games returned by the live scoreboard; showing the saved schedule."
+        if rows:
+            _render_table(rows, data, warning)
+        elif data is None or warning:
+            st.info(UNAVAILABLE_MESSAGE)
+        else:
+            st.write(NO_GAMES_MESSAGE)
+
+    body()

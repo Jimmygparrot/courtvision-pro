@@ -1,21 +1,4 @@
-"""Keep the saved NBA schedule in step with rescheduled games.
-
-The saved schedule (``data/nba_schedule_<season>.csv``) was captured once, so
-a game the NBA later moved (like IND @ ATL and TOR @ SAS on 2026-12-02) kept
-its old date. This module compares the schedule with ESPN's scoreboard for a
-window around today and corrects only the tipoff time of games that moved.
-
-Safety rules:
-
-* Games are matched to ESPN events by home/away pairing within a few days,
-  one-to-one, using ``espn_results``.
-* Rows are never added or removed, and only ``gameDateTimeUTC`` changes. Every
-  other value is carried over exactly.
-* A run proposing more than ``MAX_CHANGES`` corrections is refused as
-  suspicious; nothing is written.
-* A write is atomic, validated by reading it back, and skipped entirely when
-  nothing changed, so repeated runs create no commits.
-"""
+"""Publish a validated NBA schedule and replay the legacy tipoff repair."""
 import io
 import logging
 import os
@@ -55,6 +38,100 @@ def _atomic_write(path, text):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch=None,
+                               page_fetch=None):
+    """Publish one atomic snapshot containing official games and verified mappings."""
+    import canonical_schedule as canonical
+    import requests
+
+    path = Path(path)
+    fetch = fetch or espn_results.fetch_scoreboard
+    if nba_fetch is None:
+        nba_fetch = canonical.fetch_json
+        page_fetch = page_fetch or canonical.fetch_games_page
+    result = {
+        "component": "schedule", "status": "error", "updated": False,
+        "changes": [], "unscheduled": [], "message": None,
+        "inserted": [], "resolved": [], "provider_warnings": [],
+    }
+    try:
+        if path.exists():
+            original = path.read_bytes().decode("utf-8")
+            raw = pd.read_csv(io.StringIO(original), dtype=str, keep_default_na=False)
+            if not set(canonical.REQUIRED) <= set(raw):
+                raise ValueError("Saved schedule columns are incomplete")
+        else:
+            original = ""
+            raw = pd.DataFrame(columns=canonical.REQUIRED)
+        before = canonical.merge_official(raw.to_dict("records"), {})
+        lookahead = LOOKAHEAD_DAYS
+        try:
+            observations = canonical.official_rows(nba_fetch(canonical.NBA_SCHEDULE_URL), season)
+        except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as error:
+            if page_fetch is None:
+                raise
+            result["provider_warnings"].append(f"NBA season feed unavailable ({_safe(error)})")
+            lookahead = 3
+            days = [today + timedelta(days=offset) for offset in range(-LOOKBACK_DAYS, lookahead + 1)]
+            observations, warnings = canonical.fallback_schedule(days, season, page_fetch)
+            result["provider_warnings"].extend(warnings)
+            if len(warnings) == len(days):
+                raise ValueError("No usable official NBA schedule response") from error
+        try:
+            observations = canonical.apply_live_snapshot(
+                nba_fetch(canonical.NBA_LIVE_URL)["scoreboard"], today, season, observations
+            )
+        except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as error:
+            result["provider_warnings"].append(f"NBA live board unavailable ({_safe(error)})")
+        records = canonical.merge_official(before.values(), observations)
+        events = {}
+        lookup = espn_results._team_lookup()
+        day = today - timedelta(days=LOOKBACK_DAYS)
+        last = today + timedelta(days=lookahead)
+        consecutive_failures = 0
+        while day <= last and consecutive_failures < 2:
+            try:
+                found, rejected = espn_results._parse_events(fetch(day), lookup, day)
+            except (espn_results.EspnUnavailable, AttributeError, TypeError, ValueError) as error:
+                result["provider_warnings"].append(f"ESPN {day} unavailable ({_safe(error)})")
+                consecutive_failures += 1
+            else:
+                consecutive_failures = 0
+                if rejected:
+                    result["provider_warnings"].append(f"ESPN {day} rejected {len(rejected)} event(s)")
+                for event in found:
+                    previous = events.setdefault(event["id"], event)
+                    if previous["key"] != event["key"]:
+                        raise ValueError(f"ESPN event {event['id']} has conflicting teams")
+            day += timedelta(days=1)
+        result["unscheduled"] = canonical.link_espn(records, events)
+        result["inserted"] = sorted(records.keys() - before.keys())
+        for game_id in sorted(records.keys() & before.keys()):
+            previous, current = before[game_id], records[game_id]
+            if (not all(team in canonical.NBA_TEAMS for team in canonical.pairing(previous))
+                    and all(team in canonical.NBA_TEAMS for team in canonical.pairing(current))
+                    and current[TIME_COLUMN] and current["gameStatus"] != "unknown"):
+                result["resolved"].append(game_id)
+            if previous[TIME_COLUMN] != current[TIME_COLUMN]:
+                result["changes"].append({"game_id": game_id,
+                                          "from_utc": previous[TIME_COLUMN],
+                                          "to_utc": current[TIME_COLUMN]})
+        columns = list(dict.fromkeys([*raw.columns, *canonical.EXTRA]))
+        frame = pd.DataFrame(records.values(), columns=columns).fillna("")
+        proposed = frame.to_csv(index=False, lineterminator="\r\n" if "\r\n" in original else "\n")
+        if proposed == original:
+            result["status"] = "up_to_date"
+            return result
+        if apply:
+            _atomic_write(path, proposed)
+            result["updated"] = True
+        result["status"] = "updated"
+        result["_snapshot"] = frame
+    except (OSError, requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as error:
+        result["message"] = f"Canonical NBA schedule could not be refreshed ({_safe(error)})"
+    return result
 
 
 def refresh_schedule(path, today, apply, fetch=None, read_schedule=None):

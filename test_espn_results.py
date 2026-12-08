@@ -91,7 +91,7 @@ def test_confirmed_days_become_snapshot_rows_with_schedule_ids():
     assert (rows["GAME_DATE"] == "2026-11-21").all()
 
 
-def test_clippers_alias_and_days_without_games_need_no_request():
+def test_clippers_alias_and_empty_days_are_checked():
     sched = scheduled(("0022600063", "2026-11-23", "LAC", "SAS"))
     calls = []
     rows, through = run(
@@ -99,8 +99,7 @@ def test_clippers_alias_and_days_without_games_need_no_request():
         {date(2026, 11, 23): board(event("LAC", "SAS", 100, 90, name=None))},
         through=date(2026, 11, 23), calls=calls,
     )
-    # 11/21 and 11/22 have no scheduled games, so only 11/23 is requested.
-    assert calls == [date(2026, 11, 23)]
+    assert calls == [date(2026, 11, day) for day in (21, 22, 23)]
     assert through == date(2026, 11, 23)
     assert len(rows) == 2
 
@@ -171,7 +170,7 @@ def test_winner_flag_that_disagrees_with_the_score_is_rejected():
     assert out.rejected[0]["reason"] == "winner flag disagrees with the score"
 
 
-def test_an_unscheduled_final_is_quarantined_not_added_and_blocks_nothing():
+def test_an_unscheduled_final_is_quarantined_and_blocks_confirmation():
     sched = scheduled(("0022600055", "2026-11-21", "PHI", "MIA"))
     out = espn_results.reconcile_results(
         sched, date(2026, 11, 20), date(2026, 11, 21),
@@ -180,6 +179,19 @@ def test_an_unscheduled_final_is_quarantined_not_added_and_blocks_nothing():
 
     assert set(out.rows["GAME_ID"]) == {"0022600055"}
     assert [u["game"] for u in out.unscheduled] == ["CLE @ NYK"]
+    assert out.complete_through == date(2026, 11, 20)
+
+
+def test_missing_schedule_day_is_checked_for_unscheduled_finals():
+    sched = scheduled(("0022600055", "2026-11-21", "PHI", "MIA"))
+    out = espn_results.reconcile_results(
+        sched, date(2026, 11, 20), date(2026, 11, 22),
+        fetch=fetcher({
+            date(2026, 11, 21): board(event("PHI", "MIA", 111, 104)),
+            date(2026, 11, 22): board(event("NYK", "CLE", 121, 102)),
+        }))
+    assert out.days_requested == ["2026-11-21", "2026-11-22"]
+    assert len(out.unscheduled) == 1
     assert out.complete_through == date(2026, 11, 21)
 
 
@@ -267,7 +279,7 @@ def test_loader_extends_stale_snapshot_without_nba_api(monkeypatch, tmp_path):
     assert winners["0022600001"] == str(team("PHI")["id"])
 
 
-def test_loader_off_day_is_fresh_without_any_request(monkeypatch, tmp_path):
+def test_loader_off_day_is_confirmed_by_scoreboards(monkeypatch, tmp_path):
     sched = scheduled(("0022600001", "2026-11-21", "PHI", "MIA"))
     sched["gameDateTimeUTC"] = "2026-11-22T00:00:00Z"
     write_loader_files(tmp_path, "2026-11-21", sched)
@@ -277,7 +289,7 @@ def test_loader_off_day_is_fresh_without_any_request(monkeypatch, tmp_path):
 
     results = nba_predictions.load_current_season_team_games()
 
-    assert calls == []
+    assert calls == [date(2026, 11, day) for day in (22, 23, 24)]
     assert results.attrs["latest_game_date"] == "2026-11-21"
     assert results.attrs["complete_through"] == "2026-11-24"
     assert results.attrs["is_stale"] is False

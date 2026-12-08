@@ -1,0 +1,97 @@
+name: Run coordinated NBA workers
+
+on:
+  schedule:
+    - cron: "5,20,35,50 * * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Apply writes (default is read-only preview)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ vars.COURTVISION_COORDINATED_WORKERS != 'true' && github.workflow || 'courtvision-production-writers' }}
+  cancel-in-progress: false
+
+jobs:
+  coordinated:
+    if: vars.COURTVISION_COORDINATED_WORKERS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: integration/postgres-on-live
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install pandas==2.3.3 requests nba_api==1.12.0 "psycopg[binary]==3.3.9"
+      - name: Run ordered workers
+        id: workers
+        env:
+          APPLY_INPUT: ${{ inputs.apply }}
+          EVENT_NAME: ${{ github.event_name }}
+          COURTVISION_CANONICAL_SETTLEMENT: ${{ vars.COURTVISION_CANONICAL_SETTLEMENT }}
+          COURTVISION_VERIFIED_PLAYER_STATS: ${{ vars.COURTVISION_VERIFIED_PLAYER_STATS }}
+          COURTVISION_AUTOMATIC_PREDICTIONS: ${{ vars.COURTVISION_AUTOMATIC_PREDICTIONS }}
+          COURTVISION_INGEST_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_INGEST_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_INGEST_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_INGEST_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_INGEST_DB_USER: ${{ secrets.COURTVISION_INGEST_DB_USER }}
+          COURTVISION_INGEST_DB_PASSWORD: ${{ secrets.COURTVISION_INGEST_DB_PASSWORD }}
+          COURTVISION_RECONCILE_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_RECONCILE_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_RECONCILE_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_RECONCILE_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_RECONCILE_DB_USER: ${{ secrets.COURTVISION_RECONCILE_DB_USER }}
+          COURTVISION_RECONCILE_DB_PASSWORD: ${{ secrets.COURTVISION_RECONCILE_DB_PASSWORD }}
+          COURTVISION_PLAYER_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_PLAYER_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_PLAYER_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_PLAYER_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_PLAYER_DB_USER: ${{ secrets.COURTVISION_PLAYER_DB_USER }}
+          COURTVISION_PLAYER_DB_PASSWORD: ${{ secrets.COURTVISION_PLAYER_DB_PASSWORD }}
+          COURTVISION_PREDICT_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_PREDICT_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_PREDICT_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_PREDICT_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_PREDICT_DB_USER: ${{ secrets.COURTVISION_PREDICT_DB_USER }}
+          COURTVISION_PREDICT_DB_PASSWORD: ${{ secrets.COURTVISION_PREDICT_DB_PASSWORD }}
+        run: |
+          export COURTVISION_CODE_VERSION="$(git rev-parse HEAD)"
+          args=(--json "$RUNNER_TEMP/coordinated-run.json")
+          if [ "$EVENT_NAME" = schedule ] || [ "$APPLY_INPUT" = true ]; then
+            args+=(--apply)
+          fi
+          python scripts/run_coordinated_workers.py "${args[@]}"
+      - name: Signal external uptime monitor
+        if: always() && github.event_name == 'schedule'
+        env:
+          HEALTHCHECK_URL: ${{ secrets.COURTVISION_HEALTHCHECK_URL }}
+          WORKER_OUTCOME: ${{ steps.workers.outcome }}
+        run: |
+          if [[ "$HEALTHCHECK_URL" != https://* ]]; then
+            echo "::error::Missing HTTPS COURTVISION_HEALTHCHECK_URL"
+            exit 1
+          fi
+          url="${HEALTHCHECK_URL%/}"
+          if [ "$WORKER_OUTCOME" != success ]; then
+            url="$url/fail"
+          fi
+          if ! curl --silent --output /dev/null --fail --max-time 8 --retry 2 --retry-max-time 20 "$url"; then
+            echo "::error::External monitoring notification failed"
+            exit 1
+          fi
+      - name: Upload worker readiness report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coordinated-worker-run
+          path: ${{ runner.temp }}/coordinated-run.json
+          if-no-files-found: warn

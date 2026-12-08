@@ -229,6 +229,21 @@ def test_lagging_player_source_is_incomplete_until_it_catches_up(repo):
     assert rs.read_status(repo)["complete"] is True
 
 
+def test_unscheduled_final_exposes_a_lagging_player_source(repo):
+    boards = {
+        date(2026, 11, 21): board(event("CHA", "CHI", 105, 107)),
+        date(2026, 11, 22): board(event("NYK", "CLE", 121, 102)),
+    }
+    code, outcome = do_run(
+        repo, boards=boards,
+        runner=player_runner(player_report(latest="2026-11-21", eligible=0, applied=False)),
+    )
+    assert outcome["team_results"]["latest_observed_game_date"] == "2026-11-22"
+    assert outcome["team_results"]["complete_through"] == "2026-11-21"
+    assert not outcome["player_stats"]["current"]
+    assert code == rs.EXIT_INCOMPLETE
+
+
 def test_player_apply_counts_and_up_to_date_detection(repo):
     _, outcome = do_run(repo, runner=player_runner(player_report(eligible=5)))
     assert outcome["player_stats"]["status"] == "updated"

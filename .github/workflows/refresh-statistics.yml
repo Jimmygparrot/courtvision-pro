@@ -5,7 +5,7 @@ name: Refresh NBA statistics
 # as integration/postgres-on-live):
 #   * team results: the snapshot extended with ESPN finals matched game by game
 #     to the saved schedule (a game the NBA moved is still recorded);
-#   * the saved schedule: tipoffs corrected for rescheduled games;
+#   * the saved schedule: official NBA games, lifecycle and verified ESPN mappings;
 #   * player game logs: the validated sportsdataverse updater.
 #
 # Scheduled workflows only run from the default branch. While this file exists
@@ -24,6 +24,7 @@ name: Refresh NBA statistics
 on:
   schedule:
     - cron: "11 */4 * * *"
+    - cron: "41 */4 * * *"
   workflow_dispatch:
     inputs:
       apply:
@@ -40,7 +41,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: refresh-statistics
+  group: ${{ vars.COURTVISION_COORDINATED_WORKERS == 'true' && github.workflow || 'courtvision-production-writers' }}
   cancel-in-progress: false
 
 env:
@@ -49,6 +50,7 @@ env:
 
 jobs:
   refresh:
+    if: vars.COURTVISION_COORDINATED_WORKERS != 'true' && (github.event_name != 'schedule' || github.event.schedule == '11 */4 * * *')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -82,15 +84,19 @@ jobs:
         run: python -m pip install pandas==2.3.3 requests nba_api==1.12.0 pytest
 
       - name: Run tests
-        run: python -m pytest test_player_cache_updater.py test_espn_results.py test_espn_schedule_mismatch.py test_schedule_refresh.py test_refresh_statistics.py -q -p no:cacheprovider
+        run: python -m pytest test_player_cache_updater.py test_espn_results.py test_espn_schedule_mismatch.py test_schedule_refresh.py test_refresh_statistics.py test_canonical_schedule.py -q -p no:cacheprovider
 
       - name: Refresh statistics
         id: refresh
         shell: bash
         env:
           MODE: ${{ steps.mode.outputs.mode }}
+          VERIFIED_PLAYER_STATS: ${{ vars.COURTVISION_VERIFIED_PLAYER_STATS }}
         run: |
           args=(--probe --out-dir "$RUNNER_TEMP/refresh")
+          if [ "$VERIFIED_PLAYER_STATS" = "true" ]; then
+            args+=(--skip-legacy-player-cache)
+          fi
           if [ "$MODE" = "apply" ]; then
             args+=(--apply)
           fi
@@ -162,3 +168,45 @@ jobs:
         run: |
           echo "Refresh exit code was ${{ steps.refresh.outputs.code }}; a later scheduled run will retry."
           exit 1
+
+  player_boxes:
+    if: vars.COURTVISION_COORDINATED_WORKERS != 'true' && vars.COURTVISION_VERIFIED_PLAYER_STATS == 'true' && (github.event.schedule == '41 */4 * * *' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install pandas==2.3.3 requests nba_api==1.12.0 "psycopg[binary]==3.3.9" pytest
+      - name: Verify official box score rules
+        run: python -m pytest test_verified_player_stats.py -q -p no:cacheprovider -k 'not postgres'
+      - name: Refresh verified player statistics
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          APPLY_INPUT: ${{ inputs.apply }}
+          COURTVISION_PLAYER_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_PLAYER_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_PLAYER_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_PLAYER_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_PLAYER_DB_USER: ${{ secrets.COURTVISION_PLAYER_DB_USER }}
+          COURTVISION_PLAYER_DB_PASSWORD: ${{ secrets.COURTVISION_PLAYER_DB_PASSWORD }}
+        run: |
+          args=(--json "$RUNNER_TEMP/player-coverage.json")
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$APPLY_INPUT" = "true" ]; then
+            args+=(--apply)
+          fi
+          python scripts/refresh_verified_players.py "${args[@]}"
+      - name: Upload player coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-player-coverage
+          path: ${{ runner.temp }}/player-coverage.json
+          if-no-files-found: ignore

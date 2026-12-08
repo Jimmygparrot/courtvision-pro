@@ -3,8 +3,9 @@
 Two independent steps, each safe to repeat:
 
 * Team results: the saved current-season snapshot is extended with ESPN finals
-  that are confirmed against the saved schedule (see ``espn_results``). Only
-  missing days are fetched. New rows are placed ahead of the existing rows,
+  that are confirmed against the saved schedule (see ``espn_results``).
+  Scoreboards are checked for each day in the reconciliation range. New rows
+  are placed ahead of the existing rows,
   which are carried over byte for byte, and the result is validated before and
   after the atomic write.
 * Player game logs: the existing ``player_cache_updater`` (sportsdataverse),
@@ -81,7 +82,7 @@ def _atomic_write(path, data):
 
 # --- team results -------------------------------------------------------------
 
-def refresh_team_results(root, today, apply, fetch=None, probe=False):
+def refresh_team_results(root, today, apply, fetch=None, probe=False, scheduled=None):
     """Extend the team snapshot with confirmed ESPN finals; never lose rows."""
     result = {
         "component": "team_results", "status": "error", "updated": False,
@@ -109,15 +110,23 @@ def refresh_team_results(root, today, apply, fetch=None, probe=False):
         return result
 
     try:
-        scheduled = nba._read_saved_schedule(Path(root) / SCHEDULE_CSV)
+        if scheduled is None:
+            scheduled = nba._read_saved_schedule(Path(root) / SCHEDULE_CSV)
+        else:
+            scheduled = nba._schedule_dates(scheduled)
     except Exception as error:
         result["message"] = f"Saved schedule is unavailable ({_safe(error)})."
         return result
 
     try:
         if probe:
-            payload = (fetch or espn_results.fetch_scoreboard)(today)
-            result["espn_events_today"] = len(payload.get("events", []))
+            try:
+                payload = (fetch or espn_results.fetch_scoreboard)(today)
+                result["espn_events_today"] = len(payload.get("events", []))
+            except espn_results.EspnUnavailable:
+                if "nba_source" not in scheduled:
+                    raise
+                result["probe_warning"] = "ESPN scoreboard unavailable"
         have_ids = {game_id for game_id, _ in existing_pairs}
         start = espn_results.scan_start(scheduled, have_ids, latest, today)
         outcome = espn_results.reconcile_results(
@@ -131,6 +140,9 @@ def refresh_team_results(root, today, apply, fetch=None, probe=False):
         return result
 
     result["complete_through"] = complete_through.isoformat()
+    result["latest_observed_game_date"] = (
+        outcome.latest_final_date.isoformat() if outcome.latest_final_date else None
+    )
     result["current"] = complete_through >= today - timedelta(days=1)
     result["discrepancies"] = outcome.summary()
     result["moved"] = outcome.moved
@@ -356,7 +368,7 @@ def read_status(root):
 # --- orchestration ------------------------------------------------------------
 
 def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
-        player_runner=None, now=None, env=None):
+        player_runner=None, now=None, env=None, nba_fetch=None, skip_legacy_player_cache=False):
     env = os.environ if env is None else env
     today = today or nba._today_eastern()
     now = now or datetime.now(timezone.utc)
@@ -369,25 +381,41 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
             f"{env.get('GITHUB_REPOSITORY', '')}/actions/runs/{env['GITHUB_RUN_ID']}"
         )
 
-    schedule = schedule_refresh.refresh_schedule(
-        Path(root) / SCHEDULE_CSV, today, apply, fetch=fetch,
+    if fetch is not None and nba_fetch is None:
+        # Explicit legacy replay fixtures only. Production uses the NBA feed.
+        schedule = schedule_refresh.refresh_schedule(
+            Path(root) / SCHEDULE_CSV, today, apply, fetch=fetch
+        )
+    else:
+        schedule = schedule_refresh.refresh_canonical_schedule(
+            Path(root) / SCHEDULE_CSV, today, apply, nba.CURRENT_SEASON,
+            fetch=fetch, nba_fetch=nba_fetch,
+        )
+    team = refresh_team_results(
+        root, today, apply, fetch=fetch, probe=probe, scheduled=schedule.pop("_snapshot", None)
     )
-    team = refresh_team_results(root, today, apply, fetch=fetch, probe=probe)
-    reference = (
-        date.fromisoformat(team["latest_game_date"])
-        if team["latest_game_date"] else today - timedelta(days=1)
-    )
-    player = refresh_player_stats(
-        root, apply, out_dir / "players", out_dir / "players_backup",
-        reference, runner=player_runner,
-    )
+    reference_dates = [
+        date.fromisoformat(value)
+        for value in (team.get("latest_game_date"), team.get("latest_observed_game_date"))
+        if value
+    ]
+    reference = max(reference_dates) if reference_dates else today - timedelta(days=1)
+    if skip_legacy_player_cache:
+        player = {"component": "player_stats", "status": "managed_in_postgres",
+                  "updated": False, "current": None, "source_latest_game_date": None,
+                  "new_games": 0, "files_updated": 0, "message": None}
+    else:
+        player = refresh_player_stats(
+            root, apply, out_dir / "players", out_dir / "players_backup",
+            reference, runner=player_runner,
+        )
 
     failed = (
         team["status"] == "error" or player["status"] == "error"
         or schedule["status"] == "error"
     )
     complete = (
-        not failed and team["current"] and player["current"]
+        not failed and team["current"] and (skip_legacy_player_cache or player["current"])
     )
     old = read_status(root)
     new_status = compute_status(
@@ -436,8 +464,12 @@ def render(outcome):
         lines.append(
             f"Schedule: {schedule['status']}; "
             f"{len(schedule['changes'])} tipoff correction(s); "
+            f"{len(schedule.get('inserted', []))} new NBA game(s); "
+            f"{len(schedule.get('resolved', []))} resolved placeholder(s); "
             f"{len(schedule['unscheduled'])} unknown ESPN game(s)."
         )
+        for warning in schedule.get("provider_warnings", []):
+            lines.append(f"  Schedule provider: {warning}")
         if schedule["message"]:
             lines.append(f"  ERROR: {schedule['message']}")
     lines.append(
@@ -470,7 +502,7 @@ def unexpected_changes(porcelain_lines):
         code, path = line[:2], line[3:]
         if path == team_path and code == "M ":
             continue
-        if path == schedule_path and code == "M ":
+        if path == schedule_path and code in {"M ", "A "}:
             continue
         if path == status_path and code in ("M ", "A "):
             continue
@@ -486,6 +518,8 @@ def main(argv=None):
                         help="Write validated updates (default: dry run).")
     parser.add_argument("--probe", action="store_true",
                         help="Also request today's ESPN scoreboard to prove access.")
+    parser.add_argument("--skip-legacy-player-cache", action="store_true",
+                        help="Delegate player statistics to the scheduled verified PostgreSQL worker.")
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--check-staged", action="store_true",
@@ -500,7 +534,7 @@ def main(argv=None):
         return 1 if problems else 0
 
     code, outcome = run(args.root, args.apply, probe=args.probe,
-                        out_dir=args.out_dir)
+                        out_dir=args.out_dir, skip_legacy_player_cache=args.skip_legacy_player_cache)
     print(render(outcome))
     return code
 

@@ -71,6 +71,7 @@ class ReconcileOutcome:
     excused: list = field(default_factory=list)
     days_requested: list = field(default_factory=list)
     days_failed: list = field(default_factory=list)
+    latest_final_date: date | None = None
 
     def summary(self):
         return {
@@ -120,8 +121,10 @@ def _parse_events(payload, team_by_name, day):
     A malformed or invalid event is reported and skipped on its own; the
     other events of the day are unaffected.
     """
+    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+        raise ValueError("ESPN scoreboard has no events list.")
     events, problems = [], []
-    for position, raw in enumerate(payload.get("events", [])):
+    for position, raw in enumerate(payload["events"]):
         try:
             competition = raw["competitions"][0]
             status = competition["status"]["type"]["name"]
@@ -131,7 +134,7 @@ def _parse_events(payload, team_by_name, day):
                 team = team_by_name[ESPN_TEAM_ALIASES.get(name, name)]
                 sides[competitor["homeAway"]] = {
                     "team": team,
-                    "score": int(competitor["score"]),
+                    "score": int(competitor["score"]) if status == FINAL_STATUS else 0,
                     "winner": bool(competitor.get("winner")),
                 }
             home, away = sides["home"], sides["away"]
@@ -145,6 +148,7 @@ def _parse_events(payload, team_by_name, day):
         key = (str(home["team"]["id"]), str(away["team"]["id"]))
         event = {
             "id": str(raw.get("id") or f"{day.isoformat()}:{position}:{key}"),
+            "provider_id": str(raw.get("id", "")).isdigit(),
             "key": key,
             "status": status,
             "final": status == FINAL_STATUS,
@@ -221,6 +225,8 @@ def _schedule_games(scheduled, have_game_ids):
             "key": (str(row["homeTeam_teamId"]), str(row["awayTeam_teamId"])),
             "regular": game_id.startswith(REGULAR_SEASON_PREFIX),
             "have": game_id in have_game_ids,
+            "mapping": str(row.get("espn_event_id", "")),
+            "status": str(row.get("gameStatus", "")),
         })
     return games
 
@@ -304,14 +310,24 @@ def reconcile_results(
     team_by_name = _team_lookup()
     have = {_normalize_game_id(game_id) for game_id in have_game_ids}
     games = _schedule_games(scheduled, have)
+    canonical = "nba_source" in scheduled
+    mapping = {game["mapping"]: game for game in games if game["mapping"].isdigit()}
+
+    def match_results():
+        if not canonical:
+            return _match(list(events.values()), games, window)
+        return {
+            event_id: mapping[event_id] for event_id, event in events.items()
+            if event_id in mapping and event["key"] == mapping[event_id]["key"]
+            and mapping[event_id]["status"] != "canceled"
+        }
 
     first_day = after_date + timedelta(days=1)
     last_day = min(through_date, after_date + timedelta(days=MAX_DAYS))
-    needed = sorted({
-        game["date"] for game in games
-        if game["regular"] and not game["have"]
-        and first_day <= game["date"] <= last_day
-    })
+    needed = [
+        date.fromordinal(day)
+        for day in range(first_day.toordinal(), last_day.toordinal() + 1)
+    ]
 
     outcome = ReconcileOutcome(rows=pd.DataFrame(columns=RESULT_COLUMNS),
                                complete_through=after_date)
@@ -328,7 +344,7 @@ def reconcile_results(
             payload = fetch(day)
             found, problems = _parse_events(payload, team_by_name, day)
         except EspnUnavailable:
-            if state["successes"] == 0:
+            if state["successes"] == 0 and not canonical:
                 raise
             failed.add(day)
             state["consecutive_failures"] += 1
@@ -371,7 +387,7 @@ def reconcile_results(
             if events[event_id]["final"]
         }
 
-    matched = _match(list(events.values()), games, window)
+    matched = match_results()
     # A game that is not final on its scheduled day may have been moved:
     # look at the days around it before calling it unresolved.
     extra = 0
@@ -387,13 +403,38 @@ def reconcile_results(
                 extra += 1
                 if not request(day):
                     break
-    matched = _match(list(events.values()), games, window)
+    matched = match_results()
     matched_ids = final_ids(matched)
+    final_dates = [event["date"] for event in events.values() if event["final"]]
+    outcome.latest_final_date = max(final_dates, default=None)
 
     rows = []
+    if canonical:
+        teams_by_id = {str(team["id"]): team for team in team_by_name.values()}
+        for row in scheduled.to_dict("records"):
+            game_id = _normalize_game_id(row["gameId"])
+            if (not row.get("nba_source") or row["gameStatus"] != "final"
+                    or game_id in have or not game_id.startswith(REGULAR_SEASON_PREFIX)):
+                continue
+            try:
+                played = date.fromisoformat(row["game_date"])
+                home, away = (int(row[name]) for name in ("home_score", "away_score"))
+                if not first_day <= played <= last_day or min(home, away) < 0 or home == away:
+                    continue
+                home_team = teams_by_id[str(row["homeTeam_teamId"])]
+                away_team = teams_by_id[str(row["awayTeam_teamId"])]
+            except (KeyError, TypeError, ValueError):
+                continue
+            final = {"home": {"team": home_team, "score": home, "winner": home > away},
+                     "away": {"team": away_team, "score": away, "winner": away > home}}
+            rows.extend(_result_rows(game_id, played, final, season_id))
+            matched_ids.add(game_id)
+            outcome.latest_final_date = max(played, outcome.latest_final_date or played)
+    official_final_ids = {row["GAME_ID"] for row in rows}
     for event_id, game in matched.items():
         event = events[event_id]
-        if not event["final"] or not game["regular"] or game["have"]:
+        if (not event["final"] or not game["regular"] or game["have"]
+                or game["id"] in official_final_ids):
             continue
         if event["date"] != game["date"]:
             outcome.moved.append({
@@ -410,8 +451,8 @@ def reconcile_results(
             continue
         outcome.unscheduled.append({
             "game": event["label"], "date": event["date"].isoformat(),
-            "reason": "no scheduled game with this pairing within "
-                      f"{window} days",
+            "reason": ("no verified NBA-to-ESPN mapping" if canonical else
+                       f"no scheduled game with this pairing within {window} days"),
         })
         logger.warning("ESPN final %s on %s matches no scheduled game; "
                        "quarantined.", event["label"], event["date"])
@@ -433,10 +474,12 @@ def reconcile_results(
         entry = {
             "game_id": game["id"], "date": game["date"].isoformat(),
         }
-        if traces and all(e["status"] in NOT_PLAYED_STATUSES for e in traces):
+        if canonical and game["status"] in {"canceled", "postponed"}:
+            outcome.excused.append({**entry, "reason": "NBA postponed or canceled"})
+        elif not canonical and traces and all(e["status"] in NOT_PLAYED_STATUSES for e in traces):
             outcome.excused.append({**entry, "reason": "postponed or canceled"})
         elif (
-            not traces and covered
+            not canonical and not traces and covered
             and game["date"] <= through_date - timedelta(days=grace)
         ):
             outcome.excused.append(
@@ -454,8 +497,15 @@ def reconcile_results(
     unresolved_days = {
         game["date"] for game in games if game["id"] in unresolved_ids
     }
+    unresolved_days.update(date.fromisoformat(item["date"]) for item in outcome.unscheduled)
+    unresolved_days.update(date.fromisoformat(item["day"]) for item in outcome.rejected)
+    unresolved_days.update(
+        event["date"] for event_id, event in events.items()
+        if event_id not in matched and not event["final"]
+        and event["status"] not in NOT_PLAYED_STATUSES
+    )
     while day <= last_day:
-        if day in unresolved_days:
+        if day in unresolved_days or day not in fetched:
             break
         complete = day
         day += timedelta(days=1)
