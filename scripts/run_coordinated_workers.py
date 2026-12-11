@@ -74,8 +74,10 @@ def run(lock, write, open_stage, flags, apply, code_version):
         espn_fetch = lru_cache(maxsize=16)(espn_results.fetch_scoreboard)
 
         def ingest():
-            report = slate_ingestion.backfill(write, day - timedelta(days=1), day, apply,
-                                             limit=2, refresh=True, espn_fetch=espn_fetch)
+            report = slate_ingestion.backfill(
+                write, day - timedelta(days=reconciliation.CHECK_DAYS - 1), day, apply,
+                limit=6, refresh_recent=2, espn_fetch=espn_fetch,
+            )
             return {"state": "incomplete" if report["unverified_days"] else "complete", **report}
 
         def settle():

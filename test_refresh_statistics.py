@@ -1,5 +1,9 @@
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+
+import canonical_schedule as canonical
+import requests
+from test_canonical_schedule import espn_fetch, event as canonical_event, game as canonical_game, nba_fetch, page
 
 import pandas as pd
 import pytest
@@ -346,3 +350,118 @@ def test_guard_allows_only_statistics_files(line):
 ])
 def test_guard_refuses_everything_else(line):
     assert rs.unexpected_changes([line])
+
+
+DECEMBER_TODAY = date(2026, 12, 10)
+MISSING = {
+    date(2026, 12, 4): ("0022601202", "2026-12-05T00:30:00Z"),
+    date(2026, 12, 5): ("0022601201", "2026-12-06T00:30:00Z"),
+    date(2026, 12, 8): ("0022601229", "2026-12-09T00:30:00Z"),
+}
+
+
+@pytest.fixture
+def december_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(rs.nba, "_today_eastern", lambda: DECEMBER_TODAY)
+    (tmp_path / rs.TEAM_CSV).parent.mkdir(parents=True)
+    (tmp_path / rs.TEAM_CSV).write_text(snapshot_csv("2026-12-03"), encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("cdn_available", [False, True])
+def test_refresh_recovers_games_older_than_schedule_lookback(december_repo, cdn_available):
+    def nba(url):
+        if not cdn_available or url == canonical.NBA_LIVE_URL:
+            raise requests.HTTPError("CDN blocked")
+        return nba_fetch(canonical_game("0022600990", "2026-12-21T00:30:00Z"))(url)
+
+    def pages(day):
+        if day in MISSING:
+            game_id, tipoff = MISSING[day]
+            return page(day, canonical_game(game_id, tipoff, status=3))
+        return page(day)
+
+    espn = espn_fetch(*(
+        canonical_event(str(401910000 + i), tipoff, final=True)
+        for i, (_, tipoff) in enumerate(MISSING.values())
+    ))
+    original = (december_repo / rs.TEAM_CSV).read_bytes()
+    code, outcome = rs.run(
+        december_repo, False, today=DECEMBER_TODAY, fetch=espn, nba_fetch=nba, page_fetch=pages,
+        skip_legacy_player_cache=True,
+    )
+
+    assert code == 0
+    assert outcome["schedule"]["changes"] == []
+    assert set(outcome["schedule"]["inserted"]) >= {item[0] for item in MISSING.values()}
+    assert outcome["schedule"]["unscheduled"] == []
+    assert set(outcome["schedule"]["mapped"]) == {item[0] for item in MISSING.values()}
+    assert outcome["team_results"]["new_rows"] == 2 * len(MISSING)
+    assert outcome["team_results"]["complete_through"] == DECEMBER_TODAY.isoformat()
+    assert (december_repo / rs.TEAM_CSV).read_bytes() == original
+    assert not (december_repo / rs.SCHEDULE_CSV).exists()
+
+
+def test_older_quarantined_game_is_retried_after_newer_results_are_saved(december_repo):
+    earlier, later = list(MISSING)[:2]
+    events = espn_fetch(*(
+        canonical_event(str(401910000 + i), MISSING[day][1], final=True)
+        for i, day in enumerate((earlier, later))
+    ))
+
+    def nba(_):
+        raise requests.HTTPError("CDN blocked")
+
+    def pages(day):
+        if day == earlier:
+            raise requests.HTTPError("Daily page temporarily unavailable")
+        return verified_pages(day)
+
+    def verified_pages(day):
+        if day in (earlier, later):
+            game_id, tipoff = MISSING[day]
+            return page(day, canonical_game(game_id, tipoff, status=3))
+        return page(day)
+
+    options = dict(today=DECEMBER_TODAY, fetch=events, nba_fetch=nba, skip_legacy_player_cache=True)
+    code, first = rs.run(december_repo, True, page_fetch=pages, **options)
+    assert code == 10
+    assert first["team_results"]["new_rows"] == 2
+    assert first["team_results"]["latest_game_date"] == later.isoformat()
+    assert first["team_results"]["complete_through"] == (earlier - timedelta(days=1)).isoformat()
+    assert len(first["team_results"]["unscheduled"]) == 1
+
+    code, second = rs.run(december_repo, True, page_fetch=verified_pages, **options)
+    assert code == 0
+    assert second["team_results"]["new_rows"] == 2
+    assert second["team_results"]["unscheduled"] == []
+
+
+def test_held_back_player_files_are_reported_separately_from_freshness(december_repo):
+    report = player_report(latest="2026-12-08", eligible=0, applied=False)
+    report["apply"].update(new_player_files_held_back=32, new_player_games_held_back=173)
+    report["summary"]["new_games"] = 173
+    result = rs.refresh_player_stats(
+        december_repo, True, december_repo / "players", december_repo / "backup", date(2026, 12, 8),
+        runner=player_runner(report),
+    )
+    assert result["status"] == "up_to_date"
+    assert result["current"] and not result["updated"]
+    assert result["new_player_files_held_back"] == 32
+    assert result["new_player_games_held_back"] == 173
+
+
+def test_official_outage_keeps_unverified_legacy_finals_quarantined(repo):
+    def blocked(_):
+        raise requests.HTTPError("Official NBA feeds unavailable")
+
+    before = team_bytes(repo)
+    code, outcome = rs.run(
+        repo, False, today=TODAY, fetch=fetcher(GOOD_BOARD), nba_fetch=blocked,
+        page_fetch=blocked, skip_legacy_player_cache=True,
+    )
+    assert code == 1
+    assert outcome["schedule"]["status"] == "error"
+    assert outcome["team_results"]["new_rows"] == 0
+    assert len(outcome["team_results"]["unscheduled"]) == 1
+    assert team_bytes(repo) == before

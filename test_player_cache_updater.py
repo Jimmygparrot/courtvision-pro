@@ -265,6 +265,10 @@ def test_apply_updates_cache_with_backup_and_rolls_back_exactly(tmp_path):
     assert list(white["Game_ID"]) == ["0022600005", "0022600001"]
     assert list(tatum["Game_ID"]) == ["0022600006", "0022600002"]
     assert not (cache_dir / f"{NEWBIE}.csv").exists()
+    report = json.loads((tmp_path / "scratch" / "report.json").read_text())
+    assert report["apply"]["gate_passed"]
+    assert report["apply"]["new_player_files_held_back"] == 1
+    assert report["apply"]["new_player_games_held_back"] == 1
     assert not [p for p in cache_dir.iterdir() if p.name.endswith(".tmp")]
 
     backup = tmp_path / "scratch" / "backup"

@@ -99,8 +99,8 @@ jobs:
           if status:
               raise SystemExit(status)
           cases = ElementTree.parse("test-reports/junit.xml").findall(".//testcase")
-          if len(cases) != 415 or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Expected all 415 regression tests to run without skips")
+          if len(cases) != 438 or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Expected all 438 regression tests to run without skips")
           PY
 
       - name: Upload regression reports

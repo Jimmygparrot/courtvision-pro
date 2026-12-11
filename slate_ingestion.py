@@ -68,13 +68,15 @@ def read_day(day, nba_fetch, espn_fetch):
         by_id = {event["id"]: event for event in events}
         if len(by_id) != len(events):
             raise ValueError("Duplicate ESPN event")
-        canonical.link_espn(rows, by_id)
+        unmapped = canonical.link_espn(rows, by_id)
     except (espn_results.EspnUnavailable, AttributeError, KeyError, TypeError, ValueError):
         if not rows:
             return None, "no_game_date_not_corroborated"
         return (board, rows), "nba_verified_espn_unavailable"
     if not rows and events:
         return None, "no_game_date_disputed"
+    if unmapped:
+        return (board, rows), "verified_nba_slate_unmapped_espn"
     return (board, rows), "verified_nba_slate" if rows else "confirmed_no_games"
 
 
@@ -115,19 +117,30 @@ def note_day(connection, day, observed_at, receipt, reason):
 
 
 def backfill(connection, first, last, apply=False, *, limit=8, refresh=False,
-             nba_fetch=canonical.fetch_games_page, espn_fetch=espn_results.fetch_scoreboard):
-    if first > last or (last - first).days > 1095 or not 1 <= limit <= MAX_DAYS:
+             refresh_recent=0, nba_fetch=canonical.fetch_games_page,
+             espn_fetch=espn_results.fetch_scoreboard):
+    if (first > last or (last - first).days > 1095 or not 1 <= limit <= MAX_DAYS
+            or not 0 <= refresh_recent <= limit):
         raise ValueError("Invalid schedule date range or request limit")
     connection.autocommit = True
     inventory = connection.execute(
         """
-        SELECT x.day::date AS game_date, r.ready, r.attempted_at
+        SELECT x.day::date AS game_date, r.ready, r.attempted_at, r.reason
         FROM generate_series(%s::timestamp,%s::timestamp,interval '1 day') AS x(day)
         LEFT JOIN public.nba_schedule_readiness r ON r.game_date=x.day::date
         ORDER BY r.attempted_at NULLS FIRST,x.day
         """, (first, last),
     ).fetchall()
-    days = [row["game_date"] for row in inventory if refresh or not row["ready"]][:limit]
+    recent = {last - timedelta(days=offset) for offset in range(refresh_recent)
+              if last - timedelta(days=offset) >= first}
+    days = sorted(recent, reverse=True)
+    retry_reasons = {"nba_verified_espn_unavailable", "verified_nba_slate_unmapped_espn"}
+    days.extend(
+        row["game_date"] for row in inventory
+        if row["game_date"] not in recent
+        and (refresh or not row["ready"] or row["reason"] in retry_reasons)
+    )
+    days = days[:limit]
     observed_at = connection.execute("SELECT clock_timestamp() AS stamp").fetchone()["stamp"]
 
     def fetch(day):

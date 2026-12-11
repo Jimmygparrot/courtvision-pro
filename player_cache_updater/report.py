@@ -172,7 +172,8 @@ def render_text(report, out_dir):
             f"Apply gate: {'PASS' if apply_info['gate_passed'] else 'FAIL'}; "
             f"eligible files: {apply_info['files_eligible']}; "
             f"new player files held back: "
-            f"{apply_info['new_player_files_held_back']}"
+            f"{apply_info['new_player_files_held_back']} "
+            f"({apply_info['new_player_games_held_back']} proposed game records)"
         )
         for blocker in apply_info["blockers"][:10]:
             lines.append(f"  BLOCKER: {blocker}")

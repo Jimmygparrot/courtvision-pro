@@ -159,6 +159,21 @@ def test_failed_and_wrong_season_nba_feeds_leave_bytes_untouched(tmp_path):
         assert path.read_bytes() == previous
 
 
+def page(day, *games):
+    cards = []
+    for game_row in games:
+        card = dict(game_row)
+        card["gameTimeUtc"] = card.pop("gameDateTimeUTC")
+        cards.append({"cardData": card})
+    props = {
+        "hasError": False, "selectedDate": day.isoformat(),
+        "allGamesInCurrentYear": {str(day.year): {day.isoformat(): len(cards)}},
+        "gameCardFeed": {"modules": [{"cards": cards}]},
+    }
+    data = json.dumps({"props": {"pageProps": props}})
+    return f'<script id="__NEXT_DATA__" type="application/json">{data}</script>'
+
+
 def test_official_website_fallback_checks_page_date_and_game_count(tmp_path):
     path = tmp_path / "schedule.csv"
 
@@ -166,18 +181,7 @@ def test_official_website_fallback_checks_page_date_and_game_count(tmp_path):
         raise requests.ConnectionError("CDN unreachable")
 
     def website(day):
-        games = []
-        if day == date(2026, 12, 4):
-            item = game(status=3)
-            item["gameTimeUtc"] = item.pop("gameDateTimeUTC")
-            games.append({"cardData": item})
-        props = {
-            "hasError": False, "selectedDate": day.isoformat(),
-            "allGamesInCurrentYear": {"2026": {day.isoformat(): len(games)}},
-            "gameCardFeed": {"modules": [{"cards": games}]},
-        }
-        data = json.dumps({"props": {"pageProps": props}})
-        return f'<script id="__NEXT_DATA__" type="application/json">{data}</script>'
+        return page(day, game(status=3)) if day == date(2026, 12, 4) else page(day)
 
     outcome = refresh_canonical_schedule(
         path, TODAY, True, SEASON, fetch=espn_fetch(event(final=True)), nba_fetch=blocked,

@@ -82,7 +82,13 @@ def _atomic_write(path, data):
 
 # --- team results -------------------------------------------------------------
 
-def refresh_team_results(root, today, apply, fetch=None, probe=False, scheduled=None):
+def _results_start(scheduled, have_ids, latest, today, confirmed_through):
+    start = espn_results.scan_start(scheduled, have_ids, latest, today)
+    return min(start, confirmed_through) if confirmed_through else start
+
+
+def refresh_team_results(root, today, apply, fetch=None, probe=False, scheduled=None,
+                         confirmed_through=None, require_canonical=False):
     """Extend the team snapshot with confirmed ESPN finals; never lose rows."""
     result = {
         "component": "team_results", "status": "error", "updated": False,
@@ -114,6 +120,10 @@ def refresh_team_results(root, today, apply, fetch=None, probe=False, scheduled=
             scheduled = nba._read_saved_schedule(Path(root) / SCHEDULE_CSV)
         else:
             scheduled = nba._schedule_dates(scheduled)
+        if require_canonical and "nba_source" not in scheduled:
+            # A failed official refresh can leave a legacy schedule behind.
+            # Its pairings must never substitute for verified provider links.
+            scheduled = scheduled.assign(nba_source="")
     except Exception as error:
         result["message"] = f"Saved schedule is unavailable ({_safe(error)})."
         return result
@@ -128,7 +138,7 @@ def refresh_team_results(root, today, apply, fetch=None, probe=False, scheduled=
                     raise
                 result["probe_warning"] = "ESPN scoreboard unavailable"
         have_ids = {game_id for game_id, _ in existing_pairs}
-        start = espn_results.scan_start(scheduled, have_ids, latest, today)
+        start = _results_start(scheduled, have_ids, latest, today, confirmed_through)
         outcome = espn_results.reconcile_results(
             scheduled, start, today,
             season_id="2" + nba.CURRENT_SEASON[:4], fetch=fetch,
@@ -269,6 +279,7 @@ def refresh_player_stats(root, apply, out_dir, backup_dir, reference_date,
         new_games=summary.get("new_games", 0),
         files_eligible=info.get("files_eligible", 0),
         new_player_files_held_back=info.get("new_player_files_held_back", 0),
+        new_player_games_held_back=info.get("new_player_games_held_back", 0),
     )
     if apply:
         applied = int(info.get("files_applied", 0)) if info.get("applied") else 0
@@ -368,7 +379,8 @@ def read_status(root):
 # --- orchestration ------------------------------------------------------------
 
 def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
-        player_runner=None, now=None, env=None, nba_fetch=None, skip_legacy_player_cache=False):
+        player_runner=None, now=None, env=None, nba_fetch=None, skip_legacy_player_cache=False,
+        page_fetch=None):
     env = os.environ if env is None else env
     today = today or nba._today_eastern()
     now = now or datetime.now(timezone.utc)
@@ -381,18 +393,38 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
             f"{env.get('GITHUB_REPOSITORY', '')}/actions/runs/{env['GITHUB_RUN_ID']}"
         )
 
-    if fetch is not None and nba_fetch is None:
+    old = read_status(root)
+    confirmed_through = None
+    use_canonical = fetch is None or nba_fetch is not None or page_fetch is not None
+    if not use_canonical:
         # Explicit legacy replay fixtures only. Production uses the NBA feed.
         schedule = schedule_refresh.refresh_schedule(
             Path(root) / SCHEDULE_CSV, today, apply, fetch=fetch
         )
     else:
+        prior_team = (old or {}).get("team_results") or {}
+        try:
+            confirmed_through = date.fromisoformat(prior_team.get("complete_through") or "")
+        except ValueError:
+            pass
+        results_after = confirmed_through
+        try:
+            snapshot, latest = nba._validate_complete_team_results(pd.read_csv(Path(root) / TEAM_CSV))
+            results_after = min(latest, confirmed_through) if confirmed_through else latest
+            saved = nba._read_saved_schedule(Path(root) / SCHEDULE_CSV)
+            results_after = _results_start(saved, set(snapshot["GAME_ID"]), latest, today,
+                                           confirmed_through)
+        except (OSError, KeyError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
+            # The team step reports invalid inputs. The ordinary schedule
+            # refresh can still run independently.
+            pass
         schedule = schedule_refresh.refresh_canonical_schedule(
             Path(root) / SCHEDULE_CSV, today, apply, nba.CURRENT_SEASON,
-            fetch=fetch, nba_fetch=nba_fetch,
+            fetch=fetch, nba_fetch=nba_fetch, page_fetch=page_fetch, results_after=results_after,
         )
     team = refresh_team_results(
-        root, today, apply, fetch=fetch, probe=probe, scheduled=schedule.pop("_snapshot", None)
+        root, today, apply, fetch=fetch, probe=probe, scheduled=schedule.pop("_snapshot", None),
+        confirmed_through=confirmed_through, require_canonical=use_canonical,
     )
     reference_dates = [
         date.fromisoformat(value)
@@ -417,7 +449,6 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
     complete = (
         not failed and team["current"] and (skip_legacy_player_cache or player["current"])
     )
-    old = read_status(root)
     new_status = compute_status(
         old, team, player, complete, now, run_url, schedule
     )
@@ -466,6 +497,7 @@ def render(outcome):
             f"{len(schedule['changes'])} tipoff correction(s); "
             f"{len(schedule.get('inserted', []))} new NBA game(s); "
             f"{len(schedule.get('resolved', []))} resolved placeholder(s); "
+            f"{len(schedule.get('mapped', []))} new verified ESPN mapping(s); "
             f"{len(schedule['unscheduled'])} unknown ESPN game(s)."
         )
         for warning in schedule.get("provider_warnings", []):
@@ -478,6 +510,12 @@ def render(outcome):
         f"{player.get('new_games')}; files eligible {player.get('files_eligible')}; "
         f"current={player['current']}"
     )
+    if player.get("new_player_files_held_back"):
+        lines.append(
+            f"  New player files held back: {player['new_player_files_held_back']} "
+            f"({player['new_player_games_held_back']} proposed game records). "
+            "Automatic refresh updates existing player files."
+        )
     if player["message"]:
         lines.append(f"  ERROR: {player['message']}")
     lines.append(

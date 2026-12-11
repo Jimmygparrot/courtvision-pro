@@ -582,6 +582,9 @@ def test_missing_team_metadata_keeps_valid_player_selectable(monkeypatch):
 
 
 def test_odds_load_without_stats_and_mixed_tables_serialize(monkeypatch):
+    import todays_schedule
+
+    monkeypatch.setenv("COURTVISION_COORDINATED_WORKERS", "false")
     at = app()
     player_id = at.selectbox(key='cv_player_id_select').value
     directory = pd.read_csv(ROOT / 'nba_players_teams.csv')
@@ -589,12 +592,23 @@ def test_odds_load_without_stats_and_mixed_tables_serialize(monkeypatch):
     player, team = selected.full_name, selected.team_name
     calls = []
     configure_odds(monkeypatch, player, team, calls)
+    now = pd.Timestamp("2026-12-11T00:15:00Z")
+    team_ids = {row["full_name"]: row["id"] for row in nba_predictions.teams.get_teams()}
+    opponent = "New York Knicks" if team != "New York Knicks" else "Denver Nuggets"
+    matchups = pd.DataFrame([{
+        "home_team_id": team_ids[team], "away_team_id": team_ids[opponent],
+        "tipoff_utc": now + timedelta(hours=1), "status": "scheduled",
+    }])
+    find_matchup = todays_schedule.find_player_matchup
+    monkeypatch.setattr(todays_schedule, "find_player_matchup", lambda row: find_matchup(row, now))
+    monkeypatch.setattr(nba_predictions, "load_todays_matchups",
+                        lambda day: (matchups, "NBA scoreboard", None))
     button(at, 'Load / Refresh Live Odds').click().run()
     assert not at.exception
     assert len(calls) == 2
     assert at.session_state['cv_live_results'][0]['Sportsbook'] == 'DraftKings'
     assert stat_metrics(at)[0].value == '—'
-    assert any('vs.' in item.value for item in at.markdown)
+    assert any(f"{player} — vs. {opponent}" in item.value for item in at.markdown)
     for table in at.dataframe:
         pa.Table.from_pandas(table.value)
     assert calls[0][1]['timeout'] == (3.05, 8)

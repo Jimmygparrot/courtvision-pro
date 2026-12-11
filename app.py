@@ -102,7 +102,9 @@ st.subheader("NBA Player Prop Analytics")
 
 st.write("Version 0.1 — Interactive Basketball Dashboard")
 
-from todays_schedule import format_tipoff, render_todays_schedule
+from todays_schedule import (
+    UNAVAILABLE_MESSAGE, find_player_matchup, format_tipoff, render_todays_schedule,
+)
 render_todays_schedule()
 
 st.divider()
@@ -947,69 +949,21 @@ projected_assists = projection["assists"]
 projected_pra = projection["pra"]
 
 
-# Upcoming matchup from the locally saved NBA schedule
-from nba_predictions import _game_status, _read_saved_schedule, _schedule_team_name
-
-
-@st.cache_data(ttl=900, max_entries=1)
-def load_nba_schedule():
-    return _read_saved_schedule("data/nba_schedule_2026-27.csv")
-
 st.subheader("🏀 Upcoming Matchup")
 
-schedule = load_nba_schedule()
 player_rows = nba_players[nba_players["id"] == player_id]
 next_game = None
-
+schedule_unavailable = False
 if not player_rows.empty:
-    player_team = player_rows.iloc[0]["team_name"]
+    next_game, schedule_unavailable = find_player_matchup(player_rows.iloc[0])
 
-    schedule = schedule.copy()
-    schedule["gameDateTimeUTC"] = schedule["tipoff_utc"]
-
-    schedule["home_team"] = [
-        _schedule_team_name(team_id, city, name)
-        for team_id, city, name in zip(
-            schedule["homeTeam_teamId"], schedule["homeTeam_teamCity"],
-            schedule["homeTeam_teamName"],
-        )
-    ]
-    schedule["away_team"] = [
-        _schedule_team_name(team_id, city, name)
-        for team_id, city, name in zip(
-            schedule["awayTeam_teamId"], schedule["awayTeam_teamCity"],
-            schedule["awayTeam_teamName"],
-        )
-    ]
-
-    upcoming = schedule[
-        (
-            (schedule["home_team"] == player_team) |
-            (schedule["away_team"] == player_team)
-        ) &
-        (schedule["gameDateTimeUTC"] > pd.Timestamp.now(tz="UTC")) &
-        (schedule["gameStatus"].map(_game_status) == "scheduled")
-    ].sort_values("gameDateTimeUTC")
-
-    if not upcoming.empty:
-        game = upcoming.iloc[0]
-        is_home = game["home_team"] == player_team
-
-        next_game = {
-            "opponent": game["away_team"] if is_home else game["home_team"],
-            "date": game["gameDateTimeUTC"].tz_convert(
-                "America/New_York"
-            ).strftime("%B %d, %Y at %I:%M %p ET"),
-            "location": "Home" if is_home else "Away"
-        }
-
-        st.write(f"**{player} — vs. {next_game['opponent']}**")
-        st.write(
-            f"📅 {next_game['date']} | Location: {next_game['location']}"
-        )
-
-if next_game is None:
-    st.info("No upcoming NBA matchup found.")
+if next_game:
+    st.markdown(f"**{player} — vs. {next_game['opponent']}**")
+    st.markdown(f"📅 {next_game['date']} | Location: {next_game['location']}")
+elif schedule_unavailable:
+    st.info(UNAVAILABLE_MESSAGE)
+else:
+    st.info("No verified upcoming matchup for this player today.")
 
 # Experimental opponent-adjusted projections
 st.subheader("Opponent-Adjusted Projections")

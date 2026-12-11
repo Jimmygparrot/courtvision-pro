@@ -203,7 +203,9 @@ def run(args):
         for player_id, (plan, path) in proposed_files.items()
         if plan.existing_file or args.include_new_players
     }
-    held_back = len(proposed_files) - len(targets)
+    held_back = [
+        plan for player_id, (plan, _) in proposed_files.items() if player_id not in targets
+    ]
     blockers = apply.gate_problems(
         context, args.min_player_coverage, args.max_corrected_records
     )
@@ -212,7 +214,8 @@ def run(args):
         "gate_passed": not blockers,
         "blockers": blockers[:20],
         "files_eligible": len(targets),
-        "new_player_files_held_back": held_back,
+        "new_player_files_held_back": len(held_back),
+        "new_player_games_held_back": sum(len(plan.new_games) for plan in held_back),
     }
 
     status = 0 if not output_problems else 1

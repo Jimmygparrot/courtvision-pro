@@ -74,8 +74,9 @@ Coordinated scheduling and monitoring
    flags only after their database backends are ready.
 4. The coordinated workflow publishes straight to PostgreSQL, then settles,
    refreshes boxes, and predicts. Its schedule is every 15 minutes. It makes
-   at most two dated NBA page requests per cycle for today and yesterday,
-   plus bounded reconciliation and box requests. It performs no Git writes.
+   up to six dated NBA page requests per cycle, prioritizing today and
+   yesterday and retrying unresolved dates in the 14-day window. Reconciliation
+   and box requests are also bounded. It performs no Git writes.
    Database transaction locks serialize approved writer tools, and each
    consumer checks its persisted evidence. Use the standalone historical
    ingestion CLI for older dates or the player CLI for specific revisions.

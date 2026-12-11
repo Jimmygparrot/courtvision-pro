@@ -42,6 +42,71 @@ def fetch_schedule_rows(game_date):
     return _schedule_rows(games), False
 
 
+def find_player_matchup(player, now=None):
+    """Return (matchup, schedule_unavailable) for the current Eastern date."""
+    from nba_api.stats.static import teams
+    from nba_predictions import load_todays_matchups
+    from slate_ingestion import coordinated_enabled
+
+    team_directory = teams.get_teams()
+    team_names = {str(team["id"]): team["full_name"] for team in team_directory}
+    team_id = str(player.get("team_id", ""))
+    if team_id not in team_names:
+        by_abbreviation = {team["abbreviation"]: str(team["id"]) for team in team_directory}
+        by_name = {name: team_id for team_id, name in team_names.items()}
+        team_id = by_abbreviation.get(
+            str(player.get("team_abbreviation", "")).strip().upper(),
+            by_name.get(player.get("team_name")),
+        )
+    if team_id is None:
+        return None, False
+
+    day = (pd.Timestamp.now(tz="UTC") if now is None else now).astimezone(EASTERN).date()
+    if coordinated_enabled():
+        import db
+
+        try:
+            rows, coverage = db.read_schedule_day(day)
+        except (db.HistoryUnavailable, db.psycopg.Error):
+            logger.exception("Canonical matchup schedule could not be read.")
+            return None, True
+        if not coverage or not coverage["ready"]:
+            return None, True
+        games = pd.DataFrame(rows)
+    else:
+        games, source, warning = load_todays_matchups(day)
+        if source != "NBA scoreboard" or warning:
+            return None, True
+    if games.empty:
+        return None, False
+
+    # Read the clock after loading so a slow lookup cannot return a game at tipoff.
+    cutoff = pd.Timestamp.now(tz="UTC") if now is None else now
+    tipoffs = pd.to_datetime(games["tipoff_utc"], utc=True, errors="coerce")
+    home_ids = games["home_team_id"].astype(str)
+    away_ids = games["away_team_id"].astype(str)
+    eligible = games.assign(tipoff_utc=tipoffs).loc[
+        games["status"].eq("scheduled")
+        & tipoffs.gt(cutoff)
+        & tipoffs.dt.tz_convert(EASTERN).dt.date.eq(day)
+        & (home_ids.eq(team_id) | away_ids.eq(team_id))
+        & home_ids.isin(team_names)
+        & away_ids.isin(team_names)
+        & home_ids.ne(away_ids)
+    ].sort_values("tipoff_utc")
+    if eligible.empty:
+        return None, False
+
+    game = eligible.iloc[0]
+    is_home = str(game["home_team_id"]) == team_id
+    opponent_id = game["away_team_id"] if is_home else game["home_team_id"]
+    return {
+        "opponent": team_names[str(opponent_id)],
+        "date": game["tipoff_utc"].tz_convert(EASTERN).strftime("%B %d, %Y at %I:%M %p ET"),
+        "location": "Home" if is_home else "Away",
+    }, False
+
+
 def _schedule_rows(games):
     from nba_predictions import _display_team
 

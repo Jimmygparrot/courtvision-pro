@@ -41,7 +41,7 @@ def _atomic_write(path, text):
 
 
 def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch=None,
-                               page_fetch=None):
+                               page_fetch=None, results_after=None):
     """Publish one atomic snapshot containing official games and verified mappings."""
     import canonical_schedule as canonical
     import requests
@@ -54,7 +54,7 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
     result = {
         "component": "schedule", "status": "error", "updated": False,
         "changes": [], "unscheduled": [], "message": None,
-        "inserted": [], "resolved": [], "provider_warnings": [],
+        "inserted": [], "resolved": [], "mapped": [], "provider_warnings": [],
     }
     try:
         if path.exists():
@@ -66,16 +66,32 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
             original = ""
             raw = pd.DataFrame(columns=canonical.REQUIRED)
         before = canonical.merge_official(raw.to_dict("records"), {})
+        # Cover the same bounded historical batch as team reconciliation, as
+        # well as the ordinary recent slate. A stale team snapshot must not
+        # depend on the failing date still being within three days of today.
+        first = today - timedelta(days=LOOKBACK_DAYS)
+        recovery_days = set()
+        if results_after is not None:
+            recovery_end = min(today, results_after + timedelta(days=espn_results.MAX_DAYS))
+            recovery_days = {
+                results_after + timedelta(days=offset)
+                for offset in range(1, (recovery_end - results_after).days + 1)
+            }
+
         lookahead = LOOKAHEAD_DAYS
+        season_available = True
         try:
             observations = canonical.official_rows(nba_fetch(canonical.NBA_SCHEDULE_URL), season)
         except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as error:
             if page_fetch is None:
                 raise
             result["provider_warnings"].append(f"NBA season feed unavailable ({_safe(error)})")
+            season_available = False
             lookahead = 3
-            days = [today + timedelta(days=offset) for offset in range(-LOOKBACK_DAYS, lookahead + 1)]
-            observations, warnings = canonical.fallback_schedule(days, season, page_fetch)
+            days = recovery_days | {
+                today + timedelta(days=offset) for offset in range(-LOOKBACK_DAYS, lookahead + 1)
+            }
+            observations, warnings = canonical.fallback_schedule(sorted(days), season, page_fetch)
             result["provider_warnings"].extend(warnings)
             if len(warnings) == len(days):
                 raise ValueError("No usable official NBA schedule response") from error
@@ -88,10 +104,17 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
         records = canonical.merge_official(before.values(), observations)
         events = {}
         lookup = espn_results._team_lookup()
-        day = today - timedelta(days=LOOKBACK_DAYS)
-        last = today + timedelta(days=lookahead)
+        days = sorted(recovery_days | {
+            first + timedelta(days=offset) for offset in range(LOOKBACK_DAYS + lookahead + 1)
+        })
         consecutive_failures = 0
-        while day <= last and consecutive_failures < 2:
+        previous_day = None
+        for day in days:
+            if previous_day is None or day - previous_day > timedelta(days=1) or day == first:
+                consecutive_failures = 0
+            previous_day = day
+            if consecutive_failures >= 2:
+                continue
             try:
                 found, rejected = espn_results._parse_events(fetch(day), lookup, day)
             except (espn_results.EspnUnavailable, AttributeError, TypeError, ValueError) as error:
@@ -105,8 +128,28 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
                     previous = events.setdefault(event["id"], event)
                     if previous["key"] != event["key"]:
                         raise ValueError(f"ESPN event {event['id']} has conflicting teams")
-            day += timedelta(days=1)
+        if season_available and page_fetch is not None:
+            # A successful season response can still predate schedule changes.
+            # Use a copy for discovery so a provisional link cannot hide an
+            # ambiguity when the official daily cards are merged.
+            probe = {key: row.copy() for key, row in records.items()}
+            gaps = canonical.link_espn(probe, events)
+            dates = sorted({
+                events[item["event_id"]]["date"] for item in gaps
+                if events[item["event_id"]]["date"] in days
+                and item["reason"] == "no verified official game"
+            })
+            if dates:
+                daily, warnings = canonical.fallback_schedule(dates, season, page_fetch)
+                result["provider_warnings"].extend(warnings)
+                records = canonical.merge_official(records.values(), daily)
+
         result["unscheduled"] = canonical.link_espn(records, events)
+        result["mapped"] = sorted(
+            game_id for game_id, row in records.items()
+            if row.get(canonical.MAPPING_COLUMN)
+            and not before.get(game_id, {}).get(canonical.MAPPING_COLUMN)
+        )
         result["inserted"] = sorted(records.keys() - before.keys())
         for game_id in sorted(records.keys() & before.keys()):
             previous, current = before[game_id], records[game_id]
@@ -122,6 +165,7 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
         frame = pd.DataFrame(records.values(), columns=columns).fillna("")
         proposed = frame.to_csv(index=False, lineterminator="\r\n" if "\r\n" in original else "\n")
         if proposed == original:
+            result["_snapshot"] = frame
             result["status"] = "up_to_date"
             return result
         if apply:
