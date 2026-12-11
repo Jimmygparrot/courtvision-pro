@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - fix/production-reliability
+      - release/streamlit-phone-20261211
 
 permissions:
   contents: read
