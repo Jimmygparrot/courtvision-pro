@@ -397,7 +397,7 @@ gameId,gameDateTimeUTC,gameStatus,homeTeam_teamId,homeTeam_teamCity,homeTeam_tea
 0022601204,2026-12-06T03:00:00Z,final,1610612757,Portland,Trail Blazers,1610612763,Memphis,Grizzlies,nba_games_page,401909453,88,102
 0022601229,2026-12-09T00:00:00Z,scheduled,1610612737,Atlanta,Hawks,1610612738,Boston,Celtics,nba_games_page,401937079,,
 0022601230,2026-12-09T02:30:00Z,scheduled,1610612763,Memphis,Grizzlies,1610612759,San Antonio,Spurs,nba_games_page,401937080,,
-0062600001,2026-12-12T01:00:00Z,1,0,,,0,,,,,,
+0062600001,2026-12-12T01:00:00Z,1,1610612738,Boston,Celtics,1610612759,San Antonio,Spurs,nba_games_page,,,
 0022600341,2026-12-12T22:00:00Z,1,1610612763,Memphis,Grizzlies,1610612749,Milwaukee,Bucks,,,,
 0022600342,2026-12-13T00:00:00Z,1,1610612764,Washington,Wizards,1610612766,Charlotte,Hornets,,,,
 0022600343,2026-12-13T00:30:00Z,1,1610612755,Philadelphia,76ers,1610612753,Orlando,Magic,,,,
