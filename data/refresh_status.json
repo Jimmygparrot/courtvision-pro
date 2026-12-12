@@ -1,31 +1,26 @@
 {
-  "complete": true,
+  "complete": false,
   "last_errors": [],
   "last_successful_update": {
-    "player_files_updated": 2,
-    "run_url": "https://github.com/Jimmygparrot/courtvision-pro/actions/runs/48761224932",
+    "player_files_updated": 261,
+    "run_url": "https://github.com/Jimmygparrot/courtvision-pro/actions/runs/48938223486",
     "schedule_games_corrected": 0,
-    "team_rows_added": 0,
-    "utc": "2026-12-11T10:11:38Z"
+    "team_rows_added": 60,
+    "utc": "2026-12-12T05:49:26Z"
   },
   "player_stats": {
     "source": "sportsdataverse player_game_logs",
-    "source_latest_game_date": "2026-12-08"
+    "source_latest_game_date": "2026-12-10"
   },
   "schedule": {
-    "games_corrected": [
-      "0022600325",
-      "0022600326",
-      "0022600336",
-      "0022600339"
-    ],
-    "last_corrected_utc": "2026-12-04T13:52:55Z"
+    "games_corrected": [],
+    "last_corrected_utc": "2026-12-12T05:49:26Z"
   },
   "schema_version": 1,
   "team_results": {
     "complete_through": "2026-12-11",
-    "latest_game_date": "2026-12-03",
-    "rows": 650,
+    "latest_game_date": "2026-12-10",
+    "rows": 710,
     "source": "saved snapshot extended with ESPN scoreboard finals"
   }
 }

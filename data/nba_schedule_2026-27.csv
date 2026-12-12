@@ -395,36 +395,36 @@ gameId,gameDateTimeUTC,gameStatus,homeTeam_teamId,homeTeam_teamCity,homeTeam_tea
 0022601202,2026-12-05T00:00:00Z,final,1610612737,Atlanta,Hawks,1610612755,Philadelphia,76ers,nba_games_page,401909450,107,98
 0022601203,2026-12-05T02:30:00Z,final,1610612742,Dallas,Mavericks,1610612759,San Antonio,Spurs,nba_games_page,401909451,122,129
 0022601204,2026-12-06T03:00:00Z,final,1610612757,Portland,Trail Blazers,1610612763,Memphis,Grizzlies,nba_games_page,401909453,88,102
-0022601229,2026-12-09T00:00:00Z,scheduled,1610612737,Atlanta,Hawks,1610612738,Boston,Celtics,nba_games_page,401937079,,
-0022601230,2026-12-09T02:30:00Z,scheduled,1610612763,Memphis,Grizzlies,1610612759,San Antonio,Spurs,nba_games_page,401937080,,
-0062600001,2026-12-12T01:00:00Z,1,1610612738,Boston,Celtics,1610612759,San Antonio,Spurs,nba_games_page,,,
-0022600341,2026-12-12T22:00:00Z,1,1610612763,Memphis,Grizzlies,1610612749,Milwaukee,Bucks,,,,
-0022600342,2026-12-13T00:00:00Z,1,1610612764,Washington,Wizards,1610612766,Charlotte,Hornets,,,,
-0022600343,2026-12-13T00:30:00Z,1,1610612755,Philadelphia,76ers,1610612753,Orlando,Magic,,,,
-0022600344,2026-12-13T01:00:00Z,1,1610612739,Cleveland,Cavaliers,1610612744,Golden State,Warriors,,,,
-0022600345,2026-12-13T01:30:00Z,1,1610612748,Miami,Heat,1610612752,New York,Knicks,,,,
-0022600346,2026-12-13T02:00:00Z,1,1610612756,Phoenix,Suns,1610612750,Minnesota,Timberwolves,,,,
-0022600347,2026-12-13T02:30:00Z,1,1610612762,Utah,Jazz,1610612743,Denver,Nuggets,,,,
-0022600348,2026-12-13T03:00:00Z,1,1610612757,Portland,Trail Blazers,1610612737,Atlanta,Hawks,,,,
-0022600349,2026-12-13T20:00:00Z,1,1610612751,Brooklyn,Nets,1610612738,Boston,Celtics,,,,
-0022600350,2026-12-13T20:30:00Z,1,1610612760,Oklahoma City,Thunder,1610612761,Toronto,Raptors,,,,
-0022600351,2026-12-13T22:00:00Z,1,1610612754,Indiana,Pacers,1610612765,Detroit,Pistons,,,,
-0022600352,2026-12-13T23:00:00Z,1,1610612741,Chicago,Bulls,1610612745,Houston,Rockets,,,,
-0022600353,2026-12-14T00:00:00Z,1,1610612759,San Antonio,Spurs,1610612746,Los Angeles,Clippers,,,,
-0022600354,2026-12-14T02:00:00Z,1,1610612758,Sacramento,Kings,1610612740,New Orleans,Pelicans,,,,
-0022600355,2026-12-15T00:00:00Z,1,1610612766,Charlotte,Hornets,1610612761,Toronto,Raptors,,,,
-0022600356,2026-12-15T00:00:00Z,1,1610612765,Detroit,Pistons,1610612751,Brooklyn,Nets,,,,
-0022600357,2026-12-15T00:00:00Z,1,1610612753,Orlando,Magic,1610612755,Philadelphia,76ers,,,,
-0022600358,2026-12-15T00:30:00Z,1,1610612738,Boston,Celtics,1610612764,Washington,Wizards,,,,
-0022600359,2026-12-15T01:00:00Z,1,1610612741,Chicago,Bulls,1610612748,Miami,Heat,,,,
-0022600360,2026-12-15T01:00:00Z,1,1610612742,Dallas,Mavericks,1610612749,Milwaukee,Bucks,,,,
-0022600361,2026-12-15T01:00:00Z,1,1610612763,Memphis,Grizzlies,1610612744,Golden State,Warriors,,,,
-0022600362,2026-12-15T01:30:00Z,1,1610612745,Houston,Rockets,1610612752,New York,Knicks,,,,
-0022600363,2026-12-15T02:00:00Z,1,1610612756,Phoenix,Suns,1610612737,Atlanta,Hawks,,,,
-0022600364,2026-12-15T02:00:00Z,1,1610612762,Utah,Jazz,1610612750,Minnesota,Timberwolves,,,,
-0022600365,2026-12-15T03:00:00Z,1,1610612747,Los Angeles,Lakers,1610612740,New Orleans,Pelicans,,,,
-0022600366,2026-12-16T01:00:00Z,1,1610612739,Cleveland,Cavaliers,1610612759,San Antonio,Spurs,,,,
-0022600367,2026-12-16T04:00:00Z,1,1610612757,Portland,Trail Blazers,1610612743,Denver,Nuggets,,,,
+0022601229,2026-12-09T00:00:00Z,final,1610612737,Atlanta,Hawks,1610612738,Boston,Celtics,nba_games_page,401937079,97,111
+0022601230,2026-12-09T02:30:00Z,final,1610612763,Memphis,Grizzlies,1610612759,San Antonio,Spurs,nba_games_page,401937080,91,109
+0062600001,2026-12-12T01:00:00Z,final,1610612738,Boston,Celtics,1610612759,San Antonio,Spurs,nba_games_page,401909456,94,84
+0022600341,2026-12-12T22:00:00Z,scheduled,1610612763,Memphis,Grizzlies,1610612749,Milwaukee,Bucks,nba_games_page,401910090,,
+0022600342,2026-12-13T00:00:00Z,scheduled,1610612764,Washington,Wizards,1610612766,Charlotte,Hornets,nba_games_page,401910091,,
+0022600343,2026-12-13T00:30:00Z,scheduled,1610612755,Philadelphia,76ers,1610612753,Orlando,Magic,nba_games_page,401910092,,
+0022600344,2026-12-13T01:00:00Z,scheduled,1610612739,Cleveland,Cavaliers,1610612744,San Francisco,Warriors,nba_games_page,401910093,,
+0022600345,2026-12-13T01:30:00Z,scheduled,1610612748,Miami,Heat,1610612752,New York,Knicks,nba_games_page,401910094,,
+0022600346,2026-12-13T02:00:00Z,scheduled,1610612756,Phoenix,Suns,1610612750,Minnesota,Timberwolves,nba_games_page,401910095,,
+0022600347,2026-12-13T02:30:00Z,scheduled,1610612762,Utah,Jazz,1610612743,Denver,Nuggets,nba_games_page,401910096,,
+0022600348,2026-12-13T03:00:00Z,scheduled,1610612757,Portland,Trail Blazers,1610612737,Atlanta,Hawks,nba_games_page,401910097,,
+0022600349,2026-12-13T20:00:00Z,scheduled,1610612751,Brooklyn,Nets,1610612738,Boston,Celtics,nba_games_page,401910098,,
+0022600350,2026-12-13T20:30:00Z,scheduled,1610612760,Oklahoma City,Thunder,1610612761,Toronto,Raptors,nba_games_page,401910099,,
+0022600351,2026-12-13T22:00:00Z,scheduled,1610612754,Indiana,Pacers,1610612765,Detroit,Pistons,nba_games_page,401910100,,
+0022600352,2026-12-13T23:00:00Z,scheduled,1610612741,Chicago,Bulls,1610612745,Houston,Rockets,nba_games_page,401910101,,
+0022600353,2026-12-14T00:00:00Z,scheduled,1610612759,San Antonio,Spurs,1610612746,Los Angeles,Clippers,nba_games_page,401910102,,
+0022600354,2026-12-14T02:00:00Z,scheduled,1610612758,Sacramento,Kings,1610612740,New Orleans,Pelicans,nba_games_page,401910103,,
+0022600355,2026-12-15T00:00:00Z,scheduled,1610612766,Charlotte,Hornets,1610612761,Toronto,Raptors,nba_games_page,401910104,,
+0022600356,2026-12-15T00:00:00Z,scheduled,1610612765,Detroit,Pistons,1610612751,Brooklyn,Nets,nba_games_page,401910105,,
+0022600357,2026-12-15T00:00:00Z,scheduled,1610612753,Orlando,Magic,1610612755,Philadelphia,76ers,nba_games_page,401910106,,
+0022600358,2026-12-15T00:30:00Z,scheduled,1610612738,Boston,Celtics,1610612764,Washington,Wizards,nba_games_page,401910107,,
+0022600359,2026-12-15T01:00:00Z,scheduled,1610612741,Chicago,Bulls,1610612748,Miami,Heat,nba_games_page,401910108,,
+0022600360,2026-12-15T01:00:00Z,scheduled,1610612742,Dallas,Mavericks,1610612749,Milwaukee,Bucks,nba_games_page,401910109,,
+0022600361,2026-12-15T01:00:00Z,scheduled,1610612763,Memphis,Grizzlies,1610612744,San Francisco,Warriors,nba_games_page,401910110,,
+0022600362,2026-12-15T01:30:00Z,scheduled,1610612745,Houston,Rockets,1610612752,New York,Knicks,nba_games_page,401910111,,
+0022600363,2026-12-15T02:00:00Z,scheduled,1610612756,Phoenix,Suns,1610612737,Atlanta,Hawks,nba_games_page,401910112,,
+0022600364,2026-12-15T02:00:00Z,scheduled,1610612762,Utah,Jazz,1610612750,Minnesota,Timberwolves,nba_games_page,401910113,,
+0022600365,2026-12-15T03:00:00Z,scheduled,1610612747,Los Angeles,Lakers,1610612740,New Orleans,Pelicans,nba_games_page,401910114,,
+0022600366,2026-12-16T01:00:00Z,scheduled,1610612739,Cleveland,Cavaliers,1610612759,San Antonio,Spurs,nba_games_page,401910115,,
+0022600367,2026-12-16T04:00:00Z,scheduled,1610612757,Portland,Trail Blazers,1610612743,Denver,Nuggets,nba_games_page,401910116,,
 0022600368,2026-12-17T00:00:00Z,1,1610612738,Boston,Celtics,1610612764,Washington,Wizards,,,,
 0022600369,2026-12-17T00:00:00Z,1,1610612766,Charlotte,Hornets,1610612746,Los Angeles,Clippers,,,,
 0022600370,2026-12-17T00:00:00Z,1,1610612765,Detroit,Pistons,1610612756,Phoenix,Suns,,,,
@@ -1280,7 +1280,20 @@ gameId,gameDateTimeUTC,gameStatus,homeTeam_teamId,homeTeam_teamCity,homeTeam_tea
 0022601210,2026-12-07T00:00:00Z,final,1610612760,Oklahoma City,Thunder,1610612747,Los Angeles,Lakers,nba_games_page,401937101,113,117
 0022601209,2026-12-07T00:00:00Z,final,1610612750,Minnesota,Timberwolves,1610612746,Los Angeles,Clippers,nba_games_page,401937100,105,104
 0022601211,2026-12-07T02:00:00Z,final,1610612743,Denver,Nuggets,1610612758,Sacramento,Kings,nba_games_page,401937102,115,102
-0022601212,2026-12-08T00:00:00Z,scheduled,1610612754,Indiana,Pacers,1610612748,Miami,Heat,nba_games_page,401937103,,
-0022601213,2026-12-08T00:30:00Z,scheduled,1610612761,Toronto,Raptors,1610612766,Charlotte,Hornets,nba_games_page,401937104,,
-0022601214,2026-12-08T01:00:00Z,scheduled,1610612741,Chicago,Bulls,1610612751,Brooklyn,Nets,nba_games_page,401937105,,
-0022601215,2026-12-08T01:00:00Z,scheduled,1610612740,New Orleans,Pelicans,1610612744,San Francisco,Warriors,nba_games_page,401937106,,
+0022601212,2026-12-08T00:00:00Z,final,1610612754,Indiana,Pacers,1610612748,Miami,Heat,nba_games_page,401937103,138,110
+0022601213,2026-12-08T00:30:00Z,final,1610612761,Toronto,Raptors,1610612766,Charlotte,Hornets,nba_games_page,401937104,117,111
+0022601214,2026-12-08T01:00:00Z,final,1610612741,Chicago,Bulls,1610612751,Brooklyn,Nets,nba_games_page,401937105,91,118
+0022601215,2026-12-08T01:00:00Z,final,1610612740,New Orleans,Pelicans,1610612744,San Francisco,Warriors,nba_games_page,401937106,119,120
+0022601216,2026-12-11T00:00:00Z,final,1610612766,Charlotte,Hornets,1610612752,New York,Knicks,nba_games_page,401937107,103,114
+0022601217,2026-12-11T00:00:00Z,final,1610612753,Orlando,Magic,1610612741,Chicago,Bulls,nba_games_page,401937108,101,106
+0022601218,2026-12-11T00:00:00Z,final,1610612764,Washington,Wizards,1610612754,Indiana,Pacers,nba_games_page,401937109,106,105
+0022601227,2026-12-11T00:00:00Z,final,1610612755,Philadelphia,76ers,1610612765,Detroit,Pistons,nba_games_page,401938680,93,110
+0022601219,2026-12-11T00:30:00Z,final,1610612751,Brooklyn,Nets,1610612740,New Orleans,Pelicans,nba_games_page,401937110,121,116
+0022601220,2026-12-11T00:30:00Z,final,1610612748,Miami,Heat,1610612739,Cleveland,Cavaliers,nba_games_page,401937111,139,89
+0022601221,2026-12-11T01:00:00Z,final,1610612749,Milwaukee,Bucks,1610612761,Toronto,Raptors,nba_games_page,401937112,119,130
+0022601228,2026-12-11T01:00:00Z,final,1610612742,Dallas,Mavericks,1610612757,Portland,Trail Blazers,nba_games_page,401938765,129,95
+0022601222,2026-12-11T02:00:00Z,final,1610612756,Phoenix,Suns,1610612760,Oklahoma City,Thunder,nba_games_page,401937113,104,123
+0022601225,2026-12-11T03:00:00Z,final,1610612758,Sacramento,Kings,1610612750,Minnesota,Timberwolves,nba_games_page,401937116,109,106
+0022601224,2026-12-11T03:00:00Z,final,1610612747,Los Angeles,Lakers,1610612762,Utah,Jazz,nba_games_page,401937115,119,120
+0022601223,2026-12-11T03:00:00Z,final,1610612744,San Francisco,Warriors,1610612743,Denver,Nuggets,nba_games_page,401937114,142,117
+0022601226,2026-12-11T03:30:00Z,final,1610612746,Los Angeles,Clippers,1610612745,Houston,Rockets,nba_games_page,401937117,113,127
