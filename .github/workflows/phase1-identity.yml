@@ -1,0 +1,65 @@
+name: Phase 1 read-only identity check
+on:
+  push:
+    branches: ['audit/phase1-identity-20261213']
+permissions: {}
+jobs:
+  compare:
+    if: github.event.created == true && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare Streamlit project and public history in a read-only transaction
+        env:
+          CV_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          CV_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          CV_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          CV_USER: ${{ secrets.COURTVISION_DB_USER }}
+          CV_PASSWORD: ${{ secrets.COURTVISION_DB_PASSWORD }}
+          CV_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+        run: |
+          python3 -I - <<'PY'
+          import os, hashlib, tempfile, subprocess, sys, re
+          def check(name, ok):
+              print("CHECK", name, "MATCH" if ok else "MISMATCH", flush=True)
+              return ok
+          def main():
+              host, port, db, user, password, ca = [os.environ['CV_'+x].strip() for x in ('HOST','PORT','NAME','USER','PASSWORD','SSLROOTCERT_PEM')]
+              if not all((host,user,password,ca)):
+                  sys.exit("BLOCKED missing configuration")
+              if not re.fullmatch(r'[a-z0-9-]+\.pooler\.supabase\.com',host):
+                  sys.exit("BLOCKED unexpected endpoint type")
+              ref=user.partition('.')[2]
+              project=check("project",hashlib.sha256(ref.encode()).hexdigest()=='adbec30f76c407377a99105b8f78e2d66211ede163bee20b7deffe3e3c0d460b')
+              if (db or 'postgres') != 'postgres':
+                  sys.exit("MISMATCH database")
+              with tempfile.NamedTemporaryFile() as cert:
+                  cert.write((ca+'\n').encode())
+                  cert.flush()
+                  env=dict(PATH=os.environ['PATH'], PGHOST=host,PGPORT=port or '5432', PGDATABASE='postgres', PGUSER=user, PGPASSWORD=password, PGSSLMODE='verify-full', PGSSLROOTCERT=cert.name, PGCONNECT_TIMEOUT='12', PGAPPNAME='courtvision-phase1-readonly')
+                  sql="""BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+                  SET LOCAL statement_timeout='10s';
+                  SET LOCAL TIME ZONE 'UTC';
+                  SELECT current_setting('transaction_read_only')='on',current_database()='postgres',
+                    count(*)=82 AND count(distinct game_id)=82 AND bool_and(settlement_status='settled'),
+                    count(*) filter(where source='pregame_saved')=74 AND count(*) filter(where source='recovered')=8,
+                    count(*) filter(where correct)=49,
+                    max(created_at)='2026-12-03 12:21:01.053860+00'::timestamptz,
+                    max(completed_at)='2026-12-04 13:55:20.798177+00'::timestamptz,
+                    md5(string_agg(to_jsonb(h)::text,'|' order by game_id,source))='ab62ada9e2eed1080c8182af0e5ceebb'
+                  FROM public.prediction_history_display h;
+                  ROLLBACK;"""
+                  p=subprocess.run(['psql','-X','-w','-qAt','-v','ON_ERROR_STOP=1'],input=sql,text=True,env=env,capture_output=True,timeout=35)
+                  if p.returncode:
+                      sys.exit('BLOCKED query or connection failed')
+                  fields=p.stdout.strip().split('|')
+                  names='read_only database public_settled source_split accuracy latest_saved latest_settled history_fingerprint'.split()
+                  if len(fields)!=len(names): sys.exit('BLOCKED unexpected response')
+                  ok=[check(n,x=='t') for n,x in zip(names,fields)]
+                  if not all(ok) or not project: sys.exit(1)
+          try:
+              main()
+          except Exception:
+              sys.exit('BLOCKED diagnostic runtime error')
+          PY
+
