@@ -10,13 +10,17 @@ permissions:
 
 jobs:
   health:
-    if: vars.COURTVISION_COORDINATED_WORKERS == 'true'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.COURTVISION_SCHEDULED_WRITES == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Validate approved revision
+        env:
+          SHA: ${{ vars.COURTVISION_WORKER_SHA }}
+        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ ]]'
       - uses: actions/checkout@v4
         with:
-          ref: integration/postgres-on-live
+          ref: ${{ vars.COURTVISION_WORKER_SHA }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:

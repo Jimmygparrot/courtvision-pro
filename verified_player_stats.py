@@ -10,6 +10,8 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import worker_safety
+import sdv_boxes
 import requests
 from psycopg.types.json import Jsonb
 
@@ -99,6 +101,7 @@ CLAIM_SQL = """
 
 
 def claim(connection, game, now, recheck_from):
+    worker_safety.check_lease()
     token = uuid4()
     force = game["identity_changed"] or (recheck_from is not None and game["game_date"] >= recheck_from)
     row = connection.execute(
@@ -122,6 +125,7 @@ def checked_box(game, fetch):
 
 
 def publish_box(connection, game, token, result, now):
+    worker_safety.check_lease()
     lines, source, error = result
     game_id = game["game_id"]
     with connection.transaction():
@@ -216,6 +220,7 @@ def covered_days(connection, season, start, today):
 
 
 def publish_coverage(connection, season, start, today, now, player_ids):
+    worker_safety.check_lease()
     with connection.transaction():
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         games = expected_games(connection, season, start, today)
@@ -262,7 +267,10 @@ def publish_coverage(connection, season, start, today, now, player_ids):
             )
         with connection.cursor() as cursor:
             cursor.executemany(COVERAGE_INSERT, records)
+        first_gap = next((d for d in scope if d not in days or lacking[d]), today)
+        through = first_gap - timedelta(days=1)
         return {
+            "verified_through": through.isoformat() if through >= start else None,
             "players_checked": len(records), "players_ready": sum(row[-1] for row in records),
             "missing_boxes": sum(lacking.values()), "unverified_days": sum(day not in days for day in scope),
         }
@@ -286,8 +294,23 @@ def run(connection, season, player_ids, apply=False, *, now=None, today=None, fe
     ]
     claims = [(game, token) for game, token in claims if token or not apply]
     outcomes = {}
+    logs = {}
+    if claims and fetch is None:
+        try:
+            logs = sdv_boxes.load(season, today)
+        except (sdv_boxes.SourceError, OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def check(game):
+        if fetch is not None:
+            return checked_box(game, fetch)
+        try:
+            return sdv_boxes.rotation(game, logs)
+        except (KeyError, TypeError, ValueError):
+            return None, None, "SportsDataVerse rotation unavailable or inconsistent"
+
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
-        for (game, token), result in zip(claims, pool.map(lambda g: checked_box(g, fetch), (g for g, _ in claims))):
+        for (game, token), result in zip(claims, pool.map(check, (g for g, _ in claims))):
             outcomes[game["game_id"]] = (
                 publish_box(connection, game, token, result, now) if apply else
                 ("would_verify" if not result[-1] else "unavailable")

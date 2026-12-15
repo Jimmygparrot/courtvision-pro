@@ -11,6 +11,7 @@ import requests
 
 import canonical_schedule as canonical
 import espn_results
+import worker_safety
 
 EASTERN = ZoneInfo("America/New_York")
 MAX_DAYS = 32
@@ -46,34 +47,121 @@ def worker_lock(connection, connect, apply):
     with connect() as lock, lock.transaction():
         if not acquire_cycle(lock):
             raise ValueError("A coordinated database writer is already running")
-        lock.execute("SET LOCAL idle_in_transaction_session_timeout='0'")
-        yield
+        lock.execute("SET LOCAL idle_in_transaction_session_timeout='16min'")
+        with worker_safety.lease(lock):
+            yield
 
 
-def read_day(day, nba_fetch, espn_fetch):
+def verified_inventory(connection, first, last):
+    """Use only source-attested identities. Database observations supersede file snapshots."""
+    from pathlib import Path
+    import csv
+    from nba_stats import CURRENT_SEASON
+    import pandas as pd
+
+    records = {}
+    path = Path(__file__).parent / "data" / f"nba_schedule_{CURRENT_SEASON}.csv"
+    if path.exists():
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            records = canonical.merge_official([
+                row for row in csv.DictReader(stream)
+                if row.get("nba_source") in {"nba_schedule", "nba_live", "nba_games_page"}
+                and row.get("gameDateTimeUTC")
+            ], {})
+    for row in connection.execute("""
+        SELECT game_id AS "gameId", tipoff_utc AS "gameDateTimeUTC", status AS "gameStatus",
+               home_team_id AS "homeTeam_teamId", away_team_id AS "awayTeam_teamId",
+               nba_source, espn_event_id, home_score, away_score FROM public.nba_games
+    """).fetchall():
+        records[row["gameId"]] = row
+    days = {}
+    for key, row in records.items():
+        if not row["gameDateTimeUTC"]:
+            continue
+        stamp = pd.Timestamp(row["gameDateTimeUTC"]).tz_convert(EASTERN)
+        if first <= stamp.date() <= last:
+            row["gameDateTimeUTC"] = stamp.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+            days.setdefault(stamp.date(), {})[key] = row
+    return days
+
+
+def espn_receipt(day, rows, events):
+    """Keep NBA identity and score provenance separate from ESPN's live status."""
+    import pandas as pd
+    by_id = {e["id"]: e for e in events}
+    if (len(by_id) != len(events) or len(events) != len(rows)
+            or len({e["key"] for e in events}) != len(events)
+            or any(not e["provider_id"] or e["date"] != day for e in events)
+            or canonical.link_espn(rows, by_id)):
+        raise ValueError("Ambiguous slate")
+    board = {}
+    for key, row in rows.items():
+        event = by_id[row["espn_event_id"]]
+        home, away = canonical.pairing(row)
+        stamp = pd.Timestamp(row["gameDateTimeUTC"])
+        if (event["key"] != (home, away) or stamp != event["start_utc"]
+                or stamp.tz_convert(EASTERN).date() != day):
+            raise ValueError("Conflicting identity or tipoff")
+        status = {"STATUS_SCHEDULED": 1, "STATUS_IN_PROGRESS": 2, "STATUS_HALFTIME": 2,
+                  "STATUS_FINAL": 3}[event["status"]]
+        if row["gameStatus"] not in {1: {"scheduled"}, 2: {"scheduled", "live"},
+                                     3: {"scheduled", "live", "final"}}[status]:
+            raise ValueError("Conflicting status")
+        if status == 3 and any(row.get(side + "_score") not in (None, "")
+                               and int(row[side + "_score"]) != event[side]["score"]
+                               for side in ("home", "away")):
+            raise ValueError("Conflicting scores")
+        board[key] = {"gameId": key, "gameDateTimeUTC": row["gameDateTimeUTC"],
+                      "gameStatus": status, "espn_event_id": event["id"],
+                      "homeTeam": {"teamId": home}, "awayTeam": {"teamId": away}}
+        canonical.official_game(board[key], row["nba_source"])
+        row["gameStatus"] = canonical.status_for(board[key])
+    return (board, rows), "verified_espn_slate"
+
+
+def read_day(day, nba_fetch, espn_fetch, saved=None):
+    try:
+        payload = espn_fetch(day)
+    except (requests.RequestException, espn_results.EspnUnavailable):
+        payload = None
+    if payload is not None:
+        try:
+            events, rejected = espn_results._parse_events(payload, espn_results._team_lookup(), day)
+            if (rejected or any(e["date"] != day for e in events)
+                    or len({e["id"] for e in events}) != len(events)):
+                raise ValueError("Invalid events")
+            if saved and events and len(events) <= len(saved):
+                return espn_receipt(day, {k: v.copy() for k, v in saved.items()}, events)
+            if saved is not None and events and len({e["key"] for e in events}) != len(events):
+                raise ValueError("Duplicate participants")
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None, "quarantined_espn_conflict"
+
     try:
         board = canonical.page_scoreboard(nba_fetch(day), day, None)
         rows = {key: canonical.official_game(game, "nba_games_page") for key, game in board.items()}
         if any(row["gameStatus"] == "unknown" or "0" in canonical.pairing(row) for row in rows.values()):
             return None, "unresolved_nba_identity"
     except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
+        if payload is not None and events:
+            return None, "quarantined_unmatched_espn"
         return None, "unconfirmed_nba_date"
     try:
-        payload = espn_fetch(day)
-        if not isinstance(payload.get("events"), list):
+        if payload is None or not isinstance(payload.get("events"), list):
             raise ValueError("Missing ESPN event feed")
-        events, rejected = espn_results._parse_events(payload, espn_results._team_lookup(), day)
-        if rejected or any(event["date"] != day for event in events):
-            raise ValueError("Incomplete ESPN event feed")
         by_id = {event["id"]: event for event in events}
-        if len(by_id) != len(events):
-            raise ValueError("Duplicate ESPN event")
+        if saved is not None and events and rows:
+            try:
+                combined = canonical.merge_official((saved or {}).values(), rows)
+                return espn_receipt(day, combined, events)
+            except (KeyError, TypeError, ValueError):
+                return None, "quarantined_espn_conflict"
         unmapped = canonical.link_espn(rows, by_id)
     except (espn_results.EspnUnavailable, AttributeError, KeyError, TypeError, ValueError):
         if not rows:
             return None, "no_game_date_not_corroborated"
         return (board, rows), "nba_verified_espn_unavailable"
-    if not rows and events:
+    if not rows and (events or saved):
         return None, "no_game_date_disputed"
     if unmapped:
         return (board, rows), "verified_nba_slate_unmapped_espn"
@@ -81,6 +169,7 @@ def read_day(day, nba_fetch, espn_fetch):
 
 
 def note_day(connection, day, observed_at, receipt, reason):
+    worker_safety.check_lease()
     board, rows = receipt if receipt is not None else (None, {})
     identities = {
         key: [row["gameDateTimeUTC"], *canonical.pairing(row)] for key, row in rows.items()
@@ -143,8 +232,10 @@ def backfill(connection, first, last, apply=False, *, limit=8, refresh=False,
     days = days[:limit]
     observed_at = connection.execute("SELECT clock_timestamp() AS stamp").fetchone()["stamp"]
 
+    inventory_by_day = verified_inventory(connection, first, last)
+
     def fetch(day):
-        return read_day(day, nba_fetch, espn_fetch)
+        return read_day(day, nba_fetch, espn_fetch, inventory_by_day.get(day, {}))
 
     outcomes = {}
     with ThreadPoolExecutor(max_workers=min(4, limit)) as pool:

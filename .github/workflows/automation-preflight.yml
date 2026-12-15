@@ -1,0 +1,120 @@
+name: Automation preflight read only
+on:
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  compare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare Streamlit project and public history in a read-only transaction
+        env:
+          CV_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          CV_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          CV_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          CV_USER: ${{ secrets.COURTVISION_DB_USER }}
+          CV_PASSWORD: ${{ secrets.COURTVISION_DB_PASSWORD }}
+          CV_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          HAS_INGEST_DB_USER: ${{ secrets.COURTVISION_INGEST_DB_USER != '' }}
+          HAS_INGEST_DB_PASSWORD: ${{ secrets.COURTVISION_INGEST_DB_PASSWORD != '' }}
+          HAS_RECONCILE_DB_USER: ${{ secrets.COURTVISION_RECONCILE_DB_USER != '' }}
+          HAS_RECONCILE_DB_PASSWORD: ${{ secrets.COURTVISION_RECONCILE_DB_PASSWORD != '' }}
+          HAS_PLAYER_DB_USER: ${{ secrets.COURTVISION_PLAYER_DB_USER != '' }}
+          HAS_PLAYER_DB_PASSWORD: ${{ secrets.COURTVISION_PLAYER_DB_PASSWORD != '' }}
+          HAS_PREDICT_DB_USER: ${{ secrets.COURTVISION_PREDICT_DB_USER != '' }}
+          HAS_PREDICT_DB_PASSWORD: ${{ secrets.COURTVISION_PREDICT_DB_PASSWORD != '' }}
+          HAS_HEALTHCHECK_URL: ${{ secrets.COURTVISION_HEALTHCHECK_URL != '' }}
+          FLAG_SCHEDULED_WRITES: ${{ vars.COURTVISION_SCHEDULED_WRITES }}
+          FLAG_COORDINATED_WORKERS: ${{ vars.COURTVISION_COORDINATED_WORKERS }}
+          FLAG_AUTOMATIC_PREDICTIONS: ${{ vars.COURTVISION_AUTOMATIC_PREDICTIONS }}
+          FLAG_VERIFIED_PLAYER_STATS: ${{ vars.COURTVISION_VERIFIED_PLAYER_STATS }}
+          FLAG_CANONICAL_SETTLEMENT: ${{ vars.COURTVISION_CANONICAL_SETTLEMENT }}
+        run: |
+          python3 -I - <<'PY'
+          import os, hashlib, tempfile, subprocess, sys, re
+          def check(name, ok):
+              print("CHECK", name, "MATCH" if ok else "MISMATCH", flush=True)
+              return ok
+          def main():
+              host, port, db, user, password, ca = [os.environ['CV_'+x].strip() for x in ('HOST','PORT','NAME','USER','PASSWORD','SSLROOTCERT_PEM')]
+              for k,v in sorted(os.environ.items()):
+                  if k.startswith('HAS_'): print('AUDIT',k,'present' if v.lower()=='true' else 'absent')
+                  if k.startswith('FLAG_'): print('AUDIT',k,'unset' if not v else 'enabled' if v.lower()=='true' else 'not_enabled')
+              for k in ('HOST','PORT','NAME','USER','PASSWORD','SSLROOTCERT_PEM'):
+                  print('AUDIT','DB_'+k,'present' if os.environ.get('CV_'+k) else 'absent')
+              if not all((host,user,password,ca)):
+                  sys.exit("BLOCKED missing configuration")
+              if not re.fullmatch(r'[a-z0-9-]+\.pooler\.supabase\.com',host):
+                  sys.exit("BLOCKED unexpected endpoint type")
+              if user.partition(".")[0] != "courtvision_app": sys.exit("BLOCKED role mismatch")
+              ref=user.partition('.')[2]
+              project=check("project",hashlib.sha256(ref.encode()).hexdigest()=='adbec30f76c407377a99105b8f78e2d66211ede163bee20b7deffe3e3c0d460b')
+              if (db or 'postgres') != 'postgres':
+                  sys.exit("MISMATCH database")
+              if not project: sys.exit('BLOCKED project mismatch')
+              with tempfile.NamedTemporaryFile() as cert:
+                  cert.write((ca+'\n').encode())
+                  cert.flush()
+                  env=dict(PATH=os.environ['PATH'], PGHOST=host,PGPORT=port or '5432', PGDATABASE='postgres', PGUSER=user, PGPASSWORD=password, PGSSLMODE='verify-full', PGSSLROOTCERT=cert.name, PGCONNECT_TIMEOUT='12', PGAPPNAME='courtvision-phase1-readonly')
+                  sql="""BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+                  SET LOCAL statement_timeout='10s';
+                  SET LOCAL TIME ZONE 'UTC';
+                  SELECT current_setting('transaction_read_only')='on',current_database()='postgres',
+                    count(*)=82 AND count(distinct game_id)=82 AND bool_and(settlement_status='settled'),
+                    count(*) filter(where source='pregame_saved')=74 AND count(*) filter(where source='recovered')=8,
+                    count(*) filter(where correct)=49,
+                    max(created_at)='2026-12-03 12:21:01.053860+00'::timestamptz,
+                    max(completed_at)='2026-12-04 13:55:20.798177+00'::timestamptz,
+                    md5(string_agg(to_jsonb(h)::text,'|' order by game_id,source))='ab62ada9e2eed1080c8182af0e5ceebb'
+                  FROM public.prediction_history_display h
+                  WHERE created_at <= '2026-12-03 12:21:01.053860+00'::timestamptz;
+                  ROLLBACK;"""
+                  p=subprocess.run(['psql','-X','-w','-qAt','-v','ON_ERROR_STOP=1'],input=sql,text=True,env=env,capture_output=True,timeout=35)
+                  if p.returncode:
+                      sys.exit('BLOCKED query or connection failed')
+                  fields=p.stdout.strip().split('|')
+                  names='read_only database public_settled source_split accuracy latest_saved latest_settled history_fingerprint'.split()
+                  if len(fields)!=len(names): sys.exit('BLOCKED unexpected response')
+                  ok=[check(n,x=='t') for n,x in zip(names,fields)]
+                  if not all(ok) or not project: sys.exit(1)
+                  errors=[]
+                  for key,query in {
+                      "app_role":"current_user='courtvision_app'",
+                      "canonical":"(SELECT enforce_canonical FROM public.nba_reconciliation_config)",
+                      "players":"(SELECT active FROM public.nba_player_stats_config)",
+                      "predictions":"(SELECT active FROM public.nba_prediction_config)",
+                      "receipt":"EXISTS(SELECT 1 FROM public.nba_schedule_coverage WHERE game_date=(now() AT TIME ZONE 'America/New_York')::date AND ready AND verified_at BETWEEN now()-interval '10 minutes' AND now())",
+                      "inventory":"EXISTS(SELECT 1 FROM public.nba_games WHERE (tipoff_utc AT TIME ZONE 'America/New_York')::date=(now() AT TIME ZONE 'America/New_York')::date AND status='scheduled' AND tipoff_utc>now())",
+                      "coverage_start":"(SELECT coverage_start IS NOT NULL FROM public.nba_reconciliation_config)",
+                      "no_app_write":"NOT has_any_column_privilege('public.predictions','UPDATE,INSERT')",
+                      "monitor_read":"has_table_privilege('public.nba_worker_runs','SELECT')",
+                      "ingest":"has_table_privilege('courtvision_ingest','public.nba_worker_runs','INSERT') AND has_table_privilege('courtvision_ingest','public.nba_schedule_days','UPDATE')",
+                      "player":"has_table_privilege('courtvision_player_ingest','public.nba_player_game_lines','INSERT')",
+                      "predict":"has_function_privilege('courtvision_predict','public.publish_automatic_prediction(uuid,text,timestamptz,text,text,date,timestamptz,jsonb,jsonb)','EXECUTE')",
+                      "reconcile":"has_function_privilege('courtvision_reconcile','public.reconcile_nba_game(text,text,text,text,integer,integer)','EXECUTE')",
+                      "restricted":"(SELECT count(*)=5 AND bool_and(rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit OR EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid))) FROM pg_roles r WHERE rolname IN ('courtvision_ingest','courtvision_reconcile','courtvision_player_ingest','courtvision_predict','courtvision_app'))",
+                      "player_start":"(SELECT coverage_start < (now() AT TIME ZONE 'America/New_York')::date FROM public.nba_player_stats_config)",
+                      "empty_workers":"NOT EXISTS(SELECT 1 FROM public.nba_worker_runs)",
+                      "empty_generation":"NOT EXISTS(SELECT 1 FROM public.nba_prediction_runs)"}.items():
+                      stmt="BEGIN READ ONLY; SET LOCAL statement_timeout='4s'; SELECT ("+query+"); ROLLBACK;"
+                      r=subprocess.run(['psql','-X','-w','-qAt','-v','ON_ERROR_STOP=1'],input=stmt,text=True,env=env,capture_output=True,timeout=18)
+                      if r.returncode: errors.append(key)
+                      print('AUDIT',key,{'t':'yes','f':'no'}.get(r.stdout.strip(),'unavailable') if not r.returncode else 'blocked')
+
+                  if errors: sys.exit('BLOCKED metadata query failure')
+          try:
+              main()
+          except Exception:
+              sys.exit('BLOCKED diagnostic runtime error')
+          PY
+
+
+      - name: Check monitor format without sending a heartbeat
+        env:
+          HEALTHCHECK_URL: ${{ secrets.COURTVISION_HEALTHCHECK_URL }}
+        run: |
+          if [[ ! "$HEALTHCHECK_URL" =~ ^https://hc-ping\.com/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/?$ ]]; then
+            echo "::error::Monitor absent or invalid"
+            exit 1
+          fi

@@ -1,145 +1,35 @@
-name: Settle NBA predictions
-
-# Records the winners of finished games on the saved pregame predictions in
-# PostgreSQL. It runs on GitHub's servers, so it needs neither your computer
-# to be on nor the Streamlit app to be open.
-#
-# Settlement only ever fills in the result of a prediction that has none. It
-# never creates or edits a prediction, and the database itself rejects a result
-# for the wrong team, for an already-settled game, or earlier than 90 minutes
-# after tipoff. Every run is safe to repeat.
-#
-# Scheduled workflows run only from the default branch (main), so the schedule
-# below stays inert until this file is placed on main. The code it runs is
-# checked out from TARGET_BRANCH, which is the branch Streamlit Cloud deploys.
-#
-# GitHub often starts scheduled runs late, so there is deliberately no "only at
-# hour N" check: several runs are scheduled across the day and each one settles
-# whatever is ready.
-#
-# Required repository secrets (Settings > Secrets and variables > Actions):
-#   COURTVISION_DB_HOST, COURTVISION_DB_USER (courtvision_app.<project-ref>),
-#   COURTVISION_DB_PASSWORD, COURTVISION_DB_SSLROOTCERT_PEM (CA certificate
-#   text). Optional: COURTVISION_DB_PORT, COURTVISION_DB_NAME.
+name: Preview canonical NBA settlement
 on:
-  schedule:
-    - cron: "23 */4 * * *"
   workflow_dispatch:
     inputs:
-      apply:
-        description: "Record results (default: dry run, nothing is written)"
-        type: boolean
-        default: false
       since:
-        description: "Only predictions with a game date on or after YYYY-MM-DD (optional)"
+        description: "Optional YYYY-MM-DD lower bound"
         type: string
         default: ""
-      diagnose:
-        description: "Also run the read-only database connection diagnosis"
-        type: boolean
-        default: false
-
 permissions:
-  contents: write
-
-concurrency:
-  group: ${{ vars.COURTVISION_COORDINATED_WORKERS == 'true' && github.workflow || 'courtvision-production-writers' }}
-  cancel-in-progress: false
-
-env:
-  TARGET_BRANCH: integration/postgres-on-live
-  PYTHONDONTWRITEBYTECODE: "1"
+  contents: read
 
 jobs:
   settle:
-    if: vars.COURTVISION_COORDINATED_WORKERS != 'true'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Decide mode
-        id: mode
-        shell: bash
+      - name: Validate approved revision
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          APPLY_INPUT: ${{ inputs.apply }}
-          SINCE_INPUT: ${{ inputs.since }}
-        run: |
-          mode=dry-run
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            mode=apply
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$APPLY_INPUT" = "true" ]; then
-            mode=apply
-          fi
-          since=""
-          if [ -n "$SINCE_INPUT" ]; then
-            if ! printf '%s' "$SINCE_INPUT" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
-              echo "since must look like 2026-12-02"; exit 1
-            fi
-            since="$SINCE_INPUT"
-          fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "since=$since" >> "$GITHUB_OUTPUT"
-          echo "Event: $EVENT_NAME; mode: $mode; since: ${since:-all pending}"
-
-      - name: Check out the deployed branch
-        uses: actions/checkout@v4
+          SHA: ${{ vars.COURTVISION_WORKER_SHA }}
+        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ ]]'
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TARGET_BRANCH }}
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+          ref: ${{ vars.COURTVISION_WORKER_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-
-      - name: Install dependencies
-        run: python -m pip install pandas==2.3.3 requests nba_api==1.12.0 "psycopg[binary]==3.3.9" pytest
-
-      - name: Run tests
-        run: python -m pytest test_settle_predictions.py test_db_diagnostics.py test_espn_results.py test_espn_schedule_mismatch.py -q -p no:cacheprovider
-
-      - name: Check database secrets are configured
-        shell: bash
+      - run: python -m pip install pandas==2.3.3 requests nba_api==1.12.0 "psycopg[binary]==3.3.9"
+      - name: Preview only
         env:
-          HOST: ${{ secrets.COURTVISION_DB_HOST }}
-          USER_NAME: ${{ secrets.COURTVISION_DB_USER }}
-          PASSWORD: ${{ secrets.COURTVISION_DB_PASSWORD }}
-          CERT: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
-        run: |
-          missing=""
-          [ -n "$HOST" ] || missing="$missing COURTVISION_DB_HOST"
-          [ -n "$USER_NAME" ] || missing="$missing COURTVISION_DB_USER"
-          [ -n "$PASSWORD" ] || missing="$missing COURTVISION_DB_PASSWORD"
-          [ -n "$CERT" ] || missing="$missing COURTVISION_DB_SSLROOTCERT_PEM"
-          if [ -n "$missing" ]; then
-            echo "Missing repository secrets:$missing"
-            exit 1
-          fi
-
-      - name: Publish canonical games
-        if: vars.COURTVISION_CANONICAL_SETTLEMENT == 'true' && steps.mode.outputs.mode == 'apply'
-        env:
-          COURTVISION_INGEST_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
-          COURTVISION_INGEST_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
-          COURTVISION_INGEST_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
-          COURTVISION_INGEST_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
-          COURTVISION_INGEST_DB_USER: ${{ secrets.COURTVISION_INGEST_DB_USER }}
-          COURTVISION_INGEST_DB_PASSWORD: ${{ secrets.COURTVISION_INGEST_DB_PASSWORD }}
-        run: python scripts/publish_canonical_games.py --apply
-
-      - name: Settle predictions
-        id: settle
-        shell: bash
-        env:
-          COURTVISION_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
-          COURTVISION_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
-          COURTVISION_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
-          COURTVISION_DB_USER: ${{ secrets.COURTVISION_DB_USER }}
-          COURTVISION_DB_PASSWORD: ${{ secrets.COURTVISION_DB_PASSWORD }}
-          COURTVISION_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
-          MODE: ${{ steps.mode.outputs.mode }}
-          SINCE: ${{ steps.mode.outputs.since }}
-          DIAGNOSE: ${{ inputs.diagnose }}
-          CANONICAL: ${{ vars.COURTVISION_CANONICAL_SETTLEMENT }}
+          SINCE_INPUT: ${{ inputs.since }}
           COURTVISION_RECONCILE_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
           COURTVISION_RECONCILE_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
           COURTVISION_RECONCILE_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
@@ -147,90 +37,9 @@ jobs:
           COURTVISION_RECONCILE_DB_USER: ${{ secrets.COURTVISION_RECONCILE_DB_USER }}
           COURTVISION_RECONCILE_DB_PASSWORD: ${{ secrets.COURTVISION_RECONCILE_DB_PASSWORD }}
         run: |
-          args=(--json "$RUNNER_TEMP/settlement.json")
-          if [ "$CANONICAL" = "true" ]; then
-            args+=(--canonical-db)
+          args=(--canonical-db)
+          if [ -n "$SINCE_INPUT" ]; then
+            [[ "$SINCE_INPUT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1
+            args+=(--since "$SINCE_INPUT")
           fi
-          if [ "$MODE" = "apply" ]; then
-            args+=(--apply --write-status)
-          fi
-          if [ -n "$SINCE" ]; then
-            args+=(--since "$SINCE")
-          fi
-          set +e
-          python scripts/settle_predictions.py "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/settlement.txt"
-          pipeline_status=("${PIPESTATUS[@]}")
-          code=${pipeline_status[0]}
-          if [ "${pipeline_status[1]}" != "0" ] && [ "$code" = "0" ]; then
-            code=1
-          fi
-          if [ "$code" = "1" ] || [ "$DIAGNOSE" = "true" ]; then
-            # Read-only: SELECTs in a read-only session, TLS verification on,
-            # no password, connection string or certificate text in the output.
-            python scripts/diagnose_db_connection.py 2>&1 | tee -a "$RUNNER_TEMP/settlement.txt"
-          fi
-          set -e
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "Settlement exit code: $code (0 done, 1 error, 10 some predictions still lack a result)"
-
-      - name: Publish run summary
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "### Prediction settlement (${{ steps.mode.outputs.mode }})"
-            echo '```'
-            cat "$RUNNER_TEMP/settlement.txt" 2>/dev/null || echo "No settlement output."
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: settlement-report
-          path: ${{ runner.temp }}/settlement.json
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Commit the settlement status when it changed
-        if: steps.mode.outputs.mode == 'apply'
-        shell: bash
-        run: |
-          test "$(git branch --show-current)" = "$TARGET_BRANCH"
-          git add -- data/settlement_status.json
-          if git diff --cached --quiet; then
-            echo "Settlement status unchanged; nothing to commit."
-            exit 0
-          fi
-          changed=$(git diff --cached --name-only)
-          if [ "$changed" != "data/settlement_status.json" ]; then
-            echo "REFUSING TO COMMIT unexpected files: $changed"
-            exit 1
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Update prediction settlement status"
-          for attempt in 1 2 3; do
-            git fetch origin "$TARGET_BRANCH"
-            if git rebase "origin/$TARGET_BRANCH" && git push origin "HEAD:$TARGET_BRANCH"; then
-              exit 0
-            fi
-            git rebase --abort 2>/dev/null || true
-            sleep $((attempt * 5))
-          done
-          echo "Could not push after 3 attempts."
-          exit 1
-
-      - name: Require complete settlement
-        if: always() && steps.settle.outputs.code != '0'
-        shell: bash
-        env:
-          SETTLEMENT_CODE: ${{ steps.settle.outputs.code }}
-        run: |
-          case "$SETTLEMENT_CODE" in
-            10) echo "::error::Overdue predictions, rejected writes, or incomplete reconciliation coverage are still open." ;;
-            "") echo "::error::Settlement did not produce an exit code." ;;
-            *)  echo "::error::Settlement exited with code $SETTLEMENT_CODE." ;;
-          esac
-          exit 1
+          python scripts/settle_predictions.py "${args[@]}"

@@ -13,6 +13,7 @@ import requests
 
 import canonical_schedule as canonical
 import slate_ingestion
+import worker_safety
 import nba_predictions as nba
 import nba_stats
 import player_box_scores
@@ -223,9 +224,13 @@ def db_now(connection):
 
 
 def publish(connection, run_id, game, day, observed_at, winner, players):
+    worker_safety.check_lease()
     inputs = {"source": BOARD_SOURCE, "game_status_source": "NBA.com game page", "observed_at": utc(observed_at),
               "tipoff_utc": utc(game["tipoff_utc"]), "game_id": game["game_id"],
               "teams": [game["home_team_id"], game["away_team_id"]]}
+    if game.get("espn_observation"):
+        inputs.update(source=game["nba_source"], game_status_source="ESPN scoreboard",
+                      espn_event_id=game["espn_event_id"])
     for row in ([winner] if winner else []) + players:
         row["manifest"]["schedule"] = inputs
     with connection.transaction():
@@ -267,9 +272,13 @@ def attempt(connection, game, run_id, day, board, observed_at, now, apply, code_
             or pd.Timestamp(official["gameDateTimeUTC"]) != game["tipoff_utc"]):
         return {**outcome, "winner": "schedule_changed", "players": "schedule_changed"}
 
-    outcome["game_page_requests"] = 1
     try:
-        game_page, _ = game_fetch(game)
+        if live.get("espn_event_id") and live["espn_event_id"] == game.get("espn_event_id"):
+            game = {**game, "espn_observation": True}
+            game_page = live
+        else:
+            outcome["game_page_requests"] = 1
+            game_page, _ = game_fetch(game)
         detail = canonical.official_game(game_page, "nba_games_page", nba.CURRENT_SEASON)
     except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
         return {**outcome, "winner": "already_exists" if old_winner else "game_status_unavailable",
@@ -356,12 +365,14 @@ def run(connection, apply=False, *, code_version, board_fetch=official_board,
     connection.autocommit = True
     run_id = uuid4()
     if apply:
+        worker_safety.check_lease()
+        if not connection.execute("SELECT active FROM public.nba_prediction_config").fetchone()["active"]:
+            return {"run_id": None, "state": "failed", "error": "publication_inactive"}
         connection.execute("INSERT INTO public.nba_prediction_runs (run_id) VALUES (%s)", (run_id,))
     report = {"run_id": str(run_id), "games": {}, "board_requests": 0,
               "game_page_requests": 0, "roster_requests": 0}
+    state = "failed"
     try:
-        if apply and not connection.execute("SELECT active FROM public.nba_prediction_config").fetchone()["active"]:
-            raise ValueError("Automatic prediction publication is inactive")
         now = db_now(connection)
         day = now.astimezone(nba.EASTERN).date()
         games = connection.execute(
@@ -421,6 +432,7 @@ def run(connection, apply=False, *, code_version, board_fetch=official_board,
             for key in ("game_page_requests", "roster_requests"):
                 report[key] += result.get(key, 0)
             if apply:
+                worker_safety.check_lease()
                 connection.execute(
                     """
                     INSERT INTO public.nba_prediction_attempts(game_id,run_id,winner_state,player_state,details)
@@ -446,9 +458,15 @@ def run(connection, apply=False, *, code_version, board_fetch=official_board,
     except Exception as error:
         report["error"] = type(error).__name__
         state = "failed"
-    if apply:
-        connection.execute(
-            "UPDATE public.nba_prediction_runs SET finished_at=clock_timestamp(),state=%s,summary=%s WHERE run_id=%s",
-            (state, Jsonb(report), run_id),
-        )
+    except BaseException:
+        state = "failed"
+        report["error"] = "interrupted"
+        raise
+    finally:
+        if apply:
+            connection.execute(
+                "UPDATE public.nba_prediction_runs SET finished_at=clock_timestamp(),state=%s,summary=%s "
+                "WHERE run_id=%s AND state='running'",
+                (state, Jsonb(report), run_id),
+            )
     return {**report, "state": state}
