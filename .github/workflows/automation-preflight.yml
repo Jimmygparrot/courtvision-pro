@@ -1,0 +1,154 @@
+name: Isolated production history audit
+on:
+  push:
+    branches: ['audit/readonly-history-20261214']
+permissions: {}
+jobs:
+  compare:
+    if: github.event_name == 'push' && github.event.created == true && github.ref == 'refs/heads/audit/readonly-history-20261214' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare Streamlit project and public history in a read-only transaction
+        env:
+          PIN_MATCH: ${{ vars.COURTVISION_WORKER_SHA == 'abcd3602f6319f63a6e55031d221a98c2dbfb6c3' }}
+          CV_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          CV_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          CV_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          CV_USER: ${{ secrets.COURTVISION_DB_USER }}
+          CV_PASSWORD: ${{ secrets.COURTVISION_DB_PASSWORD }}
+          CV_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          HAS_INGEST_DB_USER: ${{ secrets.COURTVISION_INGEST_DB_USER != '' }}
+          HAS_INGEST_DB_PASSWORD: ${{ secrets.COURTVISION_INGEST_DB_PASSWORD != '' }}
+          HAS_RECONCILE_DB_USER: ${{ secrets.COURTVISION_RECONCILE_DB_USER != '' }}
+          HAS_RECONCILE_DB_PASSWORD: ${{ secrets.COURTVISION_RECONCILE_DB_PASSWORD != '' }}
+          HAS_PLAYER_DB_USER: ${{ secrets.COURTVISION_PLAYER_DB_USER != '' }}
+          HAS_PLAYER_DB_PASSWORD: ${{ secrets.COURTVISION_PLAYER_DB_PASSWORD != '' }}
+          HAS_PREDICT_DB_USER: ${{ secrets.COURTVISION_PREDICT_DB_USER != '' }}
+          HAS_PREDICT_DB_PASSWORD: ${{ secrets.COURTVISION_PREDICT_DB_PASSWORD != '' }}
+          HAS_HEALTHCHECK_URL: ${{ secrets.COURTVISION_HEALTHCHECK_URL != '' }}
+          FLAG_SCHEDULED_WRITES: ${{ vars.COURTVISION_SCHEDULED_WRITES }}
+          FLAG_COORDINATED_WORKERS: ${{ vars.COURTVISION_COORDINATED_WORKERS }}
+          FLAG_AUTOMATIC_PREDICTIONS: ${{ vars.COURTVISION_AUTOMATIC_PREDICTIONS }}
+          FLAG_VERIFIED_PLAYER_STATS: ${{ vars.COURTVISION_VERIFIED_PLAYER_STATS }}
+          FLAG_CANONICAL_SETTLEMENT: ${{ vars.COURTVISION_CANONICAL_SETTLEMENT }}
+        run: |
+          python3 -I - <<'PY'
+          import os, hashlib, tempfile, subprocess, sys, re
+          def check(name, ok):
+              print("CHECK", name, "MATCH" if ok else "MISMATCH", flush=True)
+              return ok
+          def main():
+              host, port, db, user, password, ca = [os.environ['CV_'+x].strip() for x in ('HOST','PORT','NAME','USER','PASSWORD','SSLROOTCERT_PEM')]
+              for k,v in sorted(os.environ.items()):
+                  if k.startswith('HAS_'): print('AUDIT',k,'present' if v.lower()=='true' else 'absent')
+                  if k.startswith('FLAG_'): print('AUDIT',k,'unset' if not v else 'enabled' if v.lower()=='true' else 'not_enabled')
+              for k in ('HOST','PORT','NAME','USER','PASSWORD','SSLROOTCERT_PEM'):
+                  print('AUDIT','DB_'+k,'present' if os.environ.get('CV_'+k) else 'absent')
+              check("pin",os.environ.get("PIN_MATCH","").lower()=="true")
+              if port not in ("","5432"): sys.exit("BLOCKED unexpected port")
+              if not all((host,user,password,ca)):
+                  sys.exit("BLOCKED missing configuration")
+              if not re.fullmatch(r'[a-z0-9-]+\.pooler\.supabase\.com',host):
+                  sys.exit("BLOCKED unexpected endpoint type")
+              if user.partition(".")[0] != "courtvision_app": sys.exit("BLOCKED role mismatch")
+              ref=user.partition('.')[2]
+              project=check("project",hashlib.sha256(ref.encode()).hexdigest()=='adbec30f76c407377a99105b8f78e2d66211ede163bee20b7deffe3e3c0d460b')
+              if (db or 'postgres') != 'postgres':
+                  sys.exit("MISMATCH database")
+              if not project: sys.exit('BLOCKED project mismatch')
+              with tempfile.NamedTemporaryFile() as cert:
+                  cert.write((ca+'\n').encode())
+                  cert.flush()
+                  env=dict(PATH=os.environ['PATH'], PGHOST=host,PGPORT=port or '5432', PGDATABASE='postgres', PGUSER=user, PGPASSWORD=password, PGSSLMODE='verify-full', PGSSLROOTCERT=cert.name, PGCONNECT_TIMEOUT='12', PGAPPNAME='courtvision-phase1-readonly')
+                  sql='''BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+                          SET LOCAL statement_timeout='10s';
+                          SET LOCAL TIME ZONE 0;
+                  SELECT 1 / ((current_setting('transaction_read_only')='on'
+                     AND current_setting('transaction_isolation')='repeatable read'
+                     AND current_database()='postgres' AND current_user='courtvision_app')::integer);
+                          SELECT current_setting('transaction_read_only')='on',current_database()='postgres',
+                            count(*)=82 AND count(distinct game_id)=82 AND bool_and(settlement_status='settled'),
+                            count(*) filter(where source='pregame_saved')=74 AND count(*) filter(where source='recovered')=8,
+                            count(*) filter(where correct)=49,
+                            max(created_at)='2026-12-03 12:21:01.053860+00'::timestamptz,
+                            max(completed_at)='2026-12-04 13:55:20.798177+00'::timestamptz,
+                            md5(string_agg(to_jsonb(h)::text,'|' order by game_id,source))='ab62ada9e2eed1080c8182af0e5ceebb'
+                          FROM public.prediction_history_display h
+                          WHERE created_at <= '2026-12-03 12:21:01.053860+00'::timestamptz;
+
+                  SELECT (current_user='courtvision_app') AS "app_role",
+                         ((SELECT enforce_canonical FROM public.nba_reconciliation_config)) AS "canonical",
+                         ((SELECT active FROM public.nba_player_stats_config)) AS "players",
+                         ((SELECT active FROM public.nba_prediction_config)) AS "predictions",
+                         (EXISTS(SELECT 1 FROM public.nba_schedule_coverage WHERE game_date=(now() AT TIME ZONE 'America/New_York')::date AND ready AND verified_at BETWEEN now()-interval '10 minutes' AND now())) AS "receipt",
+                         (EXISTS(SELECT 1 FROM public.nba_games WHERE (tipoff_utc AT TIME ZONE 'America/New_York')::date=(now() AT TIME ZONE 'America/New_York')::date AND status='scheduled' AND tipoff_utc>now())) AS "inventory",
+                         ((SELECT coverage_start IS NOT NULL FROM public.nba_reconciliation_config)) AS "coverage_start",
+                         (NOT has_any_column_privilege('public.predictions','UPDATE,INSERT')) AS "no_app_write",
+                         (has_table_privilege('public.nba_worker_runs','SELECT')) AS "monitor_read",
+                         (has_table_privilege('courtvision_ingest','public.nba_worker_runs','INSERT') AND has_table_privilege('courtvision_ingest','public.nba_schedule_days','UPDATE')) AS "ingest",
+                         (has_table_privilege('courtvision_player_ingest','public.nba_player_game_lines','INSERT')) AS "player",
+                         (has_function_privilege('courtvision_predict','public.publish_automatic_prediction(uuid,text,timestamptz,text,text,date,timestamptz,jsonb,jsonb)','EXECUTE')) AS "predict",
+                         (has_function_privilege('courtvision_reconcile','public.reconcile_nba_game(text,text,text,text,integer,integer)','EXECUTE')) AS "reconcile",
+                         ((SELECT count(*)=5 AND bool_and(rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit OR EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid))) FROM pg_roles r WHERE rolname IN ('courtvision_ingest','courtvision_reconcile','courtvision_player_ingest','courtvision_predict','courtvision_app'))) AS "restricted",
+                         ((SELECT coverage_start < (now() AT TIME ZONE 'America/New_York')::date FROM public.nba_player_stats_config)) AS "player_start",
+                         (NOT EXISTS(SELECT 1 FROM public.nba_worker_runs)) AS "empty_workers",
+                         (NOT EXISTS(SELECT 1 FROM public.nba_prediction_runs)) AS "empty_generation";
+                  SELECT count(*),count(distinct game_id),count(*) filter(where settlement_status='settled'),
+                         count(*) filter(where correct),round(100.0*count(*) filter(where correct)/nullif(count(*),0),2)
+                  FROM public.prediction_history_display WHERE created_at <= '2026-12-03 12:21:01.053860+00'::timestamptz;
+                  SELECT count(*),count(*) filter(where settlement_status='settled'),
+                         count(*) filter(where settlement_status<>'settled'),
+                         count(*) filter(where tipoff_utc is null or created_at>=tipoff_utc),
+                         count(*)-count(distinct game_id),
+                         (SELECT count(*) FROM public.nba_player_predictions WHERE created_at>'2026-12-03 12:21:01.053860+00'::timestamptz),
+                         (SELECT count(*) FROM public.prediction_history_all WHERE created_at IS NULL),
+                         (SELECT count(*) FROM public.prediction_history_all)
+                  FROM public.prediction_history_display WHERE created_at>'2026-12-03 12:21:01.053860+00'::timestamptz;
+                  SELECT (now() AT TIME ZONE 'America/New_York')::date,
+                         (SELECT max(game_date) FROM public.nba_schedule_coverage WHERE ready),
+                         (SELECT max(game_date) FROM public.nba_player_verified_days),
+                         (SELECT coverage_start FROM public.nba_reconciliation_config),
+                         (SELECT coverage_start FROM public.nba_player_stats_config),
+                         (SELECT count(*) FROM public.nba_games WHERE (tipoff_utc AT TIME ZONE 'America/New_York')::date=(now() AT TIME ZONE 'America/New_York')::date),
+                         (SELECT count(*) FROM public.nba_worker_runs WHERE state='running'),
+                         (SELECT count(*) FROM public.nba_prediction_runs WHERE state='running');
+                  SELECT count(*),count(*) filter(where ready and last_verified_at between now()-interval '12 hours' and now()
+                         and verified_through >= (now() AT TIME ZONE 'America/New_York')::date-1),
+                         max(verified_through), max(latest_appearance)
+                  FROM public.nba_player_coverage WHERE season='2026-27';
+                  SELECT has_function_privilege('courtvision_reconcile','public.settle_canonical_prediction(text,text)','EXECUTE'),
+                         NOT has_any_column_privilege('public.predictions_recovered','UPDATE,INSERT'),
+                         NOT has_table_privilege('public.predictions','DELETE,TRUNCATE'),
+                         NOT has_table_privilege('public.predictions_recovered','DELETE,TRUNCATE'),
+                         NOT has_function_privilege('public.publish_automatic_prediction(uuid,text,timestamptz,text,text,date,timestamptz,jsonb,jsonb)','EXECUTE'),
+                         NOT has_function_privilege('public.settle_canonical_prediction(text,text)','EXECUTE'),
+                         (SELECT coverage_start IS NOT NULL AND coverage_start < (now() AT TIME ZONE 'America/New_York')::date
+                          AND (SELECT count(*) FROM public.nba_player_verified_days
+                               WHERE game_date>=coverage_start AND game_date<(now() AT TIME ZONE 'America/New_York')::date)
+                               =(now() AT TIME ZONE 'America/New_York')::date-coverage_start
+                          FROM public.nba_reconciliation_config);
+                  SELECT current_setting('transaction_read_only')='on';
+                  ROLLBACK;'''
+                  p=subprocess.run(['psql','-X','-w','-qAt','-v','ON_ERROR_STOP=1'],input=sql,text=True,env=env,capture_output=True,timeout=55)
+                  if p.returncode: sys.exit('BLOCKED read-only transaction failed')
+                  rows=p.stdout.splitlines()
+                  names=['guard', 'read_only database public_settled source_split accuracy latest_saved latest_settled history_fingerprint', 'app_role canonical players predictions receipt inventory coverage_start no_app_write monitor_read ingest player predict reconcile restricted player_start empty_workers empty_generation', 'original distinct_games settled correct percent', 'newer newer_settled newer_other bad_tipoffs duplicates newer_players null_dates all_history', 'et_day schedule_through_latest latest_verified_day team_start stats_start today_games running_cycles running_predictions', 'coverage_rows fresh_players latest_player_coverage latest_appearance', 'settle_grant recovered_locked predictions_delete_locked recovered_delete_locked app_cannot_publish app_cannot_settle prior_days_verified', 'readonly_end']
+                  if len(rows)!=len(names): sys.exit('BLOCKED result shape')
+                  values={}
+                  for line,labels in zip(rows,names):
+                      fields=line.split('|')
+                      if len(fields)!=len(labels.split()): sys.exit('BLOCKED field count')
+                      for label,value in zip(labels.split(),fields):
+                          if not re.fullmatch(r'(?:[tf]|[0-9]{1,12}(?:[.][0-9]{2})?|[0-9]{4}-[0-9]{2}-[0-9]{2})?',value):
+                              sys.exit('BLOCKED unexpected field')
+                          values[label]=value or 'none'
+                  if values['guard']!='1' or values['readonly_end']!='t': sys.exit('BLOCKED transaction mode')
+                  for key,value in values.items(): print('RESULT',key,value)
+                  if not all(values[k]=='t' for k in names[1].split()) or values['percent']!='59.76':
+                      sys.exit('FAIL historical baseline')
+          try:
+              main()
+          except Exception:
+              sys.exit("BLOCKED diagnostic failure")
+          PY
