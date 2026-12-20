@@ -457,11 +457,11 @@ gameId,gameDateTimeUTC,gameStatus,homeTeam_teamId,homeTeam_teamCity,homeTeam_tea
 0022600397,2026-12-20T00:00:00Z,final,1610612737,Atlanta,Hawks,1610612753,Orlando,Magic,nba_games_page,401910146,99,91
 0022600398,2026-12-20T01:00:00Z,final,1610612742,Dallas,Mavericks,1610612741,Chicago,Bulls,nba_games_page,401910147,128,107
 0022600399,2026-12-20T02:00:00Z,final,1610612743,Denver,Nuggets,1610612747,Los Angeles,Lakers,nba_games_page,401910148,106,114
-0022600400,2026-12-20T20:00:00Z,scheduled,1610612751,Brooklyn,Nets,1610612764,Washington,Wizards,nba_games_page,401910149,,
-0022600401,2026-12-20T20:30:00Z,scheduled,1610612761,Toronto,Raptors,1610612745,Houston,Rockets,nba_games_page,401910150,,
-0022600402,2026-12-20T21:00:00Z,scheduled,1610612763,Memphis,Grizzlies,1610612756,Phoenix,Suns,nba_games_page,401910151,,
-0022600403,2026-12-20T23:00:00Z,scheduled,1610612739,Cleveland,Cavaliers,1610612762,Utah,Jazz,nba_games_page,401910152,,
-0022600404,2026-12-20T23:00:00Z,scheduled,1610612748,Miami,Heat,1610612758,Sacramento,Kings,nba_games_page,401910153,,
+0022600400,2026-12-20T20:00:00Z,final,1610612751,Brooklyn,Nets,1610612764,Washington,Wizards,nba_games_page,401910149,105,102
+0022600401,2026-12-20T20:30:00Z,final,1610612761,Toronto,Raptors,1610612745,Houston,Rockets,nba_games_page,401910150,108,106
+0022600402,2026-12-20T21:00:00Z,final,1610612763,Memphis,Grizzlies,1610612756,Phoenix,Suns,nba_games_page,401910151,96,105
+0022600403,2026-12-20T23:00:00Z,live,1610612739,Cleveland,Cavaliers,1610612762,Utah,Jazz,nba_games_page,401910152,,
+0022600404,2026-12-20T23:00:00Z,live,1610612748,Miami,Heat,1610612758,Sacramento,Kings,nba_games_page,401910153,,
 0022600405,2026-12-21T00:00:00Z,scheduled,1610612737,Atlanta,Hawks,1610612760,Oklahoma City,Thunder,nba_games_page,401910154,,
 0022600406,2026-12-21T00:00:00Z,scheduled,1610612740,New Orleans,Pelicans,1610612759,San Antonio,Spurs,nba_games_page,401910155,,
 0022600407,2026-12-21T01:00:00Z,scheduled,1610612738,Boston,Celtics,1610612765,Detroit,Pistons,nba_games_page,401910156,,
