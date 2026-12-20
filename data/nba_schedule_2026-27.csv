@@ -453,10 +453,10 @@ gameId,gameDateTimeUTC,gameStatus,homeTeam_teamId,homeTeam_teamCity,homeTeam_tea
 0022600393,2026-12-19T01:00:00Z,final,1610612750,Minnesota,Timberwolves,1610612747,Los Angeles,Lakers,nba_games_page,401910142,116,131
 0022600394,2026-12-19T01:00:00Z,final,1610612740,New Orleans,Pelicans,1610612758,Sacramento,Kings,nba_games_page,401910143,112,123
 0022600395,2026-12-19T01:00:00Z,final,1610612759,San Antonio,Spurs,1610612741,Chicago,Bulls,nba_games_page,401910144,107,111
-0022600396,2026-12-19T23:00:00Z,scheduled,1610612766,Charlotte,Hornets,1610612757,Portland,Trail Blazers,nba_games_page,401910145,,
-0022600397,2026-12-20T00:00:00Z,scheduled,1610612737,Atlanta,Hawks,1610612753,Orlando,Magic,nba_games_page,401910146,,
-0022600398,2026-12-20T01:00:00Z,scheduled,1610612742,Dallas,Mavericks,1610612741,Chicago,Bulls,nba_games_page,401910147,,
-0022600399,2026-12-20T02:00:00Z,scheduled,1610612743,Denver,Nuggets,1610612747,Los Angeles,Lakers,nba_games_page,401910148,,
+0022600396,2026-12-19T23:00:00Z,final,1610612766,Charlotte,Hornets,1610612757,Portland,Trail Blazers,nba_games_page,401910145,108,119
+0022600397,2026-12-20T00:00:00Z,final,1610612737,Atlanta,Hawks,1610612753,Orlando,Magic,nba_games_page,401910146,99,91
+0022600398,2026-12-20T01:00:00Z,final,1610612742,Dallas,Mavericks,1610612741,Chicago,Bulls,nba_games_page,401910147,128,107
+0022600399,2026-12-20T02:00:00Z,final,1610612743,Denver,Nuggets,1610612747,Los Angeles,Lakers,nba_games_page,401910148,106,114
 0022600400,2026-12-20T20:00:00Z,scheduled,1610612751,Brooklyn,Nets,1610612764,Washington,Wizards,nba_games_page,401910149,,
 0022600401,2026-12-20T20:30:00Z,scheduled,1610612761,Toronto,Raptors,1610612745,Houston,Rockets,nba_games_page,401910150,,
 0022600402,2026-12-20T21:00:00Z,scheduled,1610612763,Memphis,Grizzlies,1610612756,Phoenix,Suns,nba_games_page,401910151,,
