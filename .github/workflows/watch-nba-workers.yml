@@ -1,0 +1,40 @@
+name: Check NBA worker health
+
+on:
+  schedule:
+    - cron: "12,27,42,57 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    if: github.run_attempt == 1 && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.COURTVISION_SCHEDULED_WRITES == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate approved revision
+        env:
+          SHA: ${{ vars.COURTVISION_WORKER_SHA }}
+        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ && "$SHA" == "abcd3602f6319f63a6e55031d221a98c2dbfb6c3" ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.COURTVISION_WORKER_SHA }}
+          persist-credentials: false
+      - name: Verify checked out worker
+        run: test "$(git rev-parse HEAD)" = "abcd3602f6319f63a6e55031d221a98c2dbfb6c3"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m pip install "psycopg[binary]==3.3.9" pandas==2.3.3
+      - name: Check database heartbeat
+        env:
+          PGOPTIONS: "-c default_transaction_read_only=on"
+          COURTVISION_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_DB_USER: ${{ secrets.COURTVISION_DB_USER }}
+          COURTVISION_DB_PASSWORD: ${{ secrets.COURTVISION_DB_PASSWORD }}
+          COURTVISION_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+        run: python scripts/check_worker_health.py
