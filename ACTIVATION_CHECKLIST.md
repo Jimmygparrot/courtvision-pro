@@ -1,4 +1,4 @@
-﻿# CourtVision Pro production activation checklist
+# CourtVision Pro production activation checklist
 
 **HOLD.** This is a release plan. Production changes require separate authorization. No historical forecast generation is part of this plan.
 
@@ -9,7 +9,7 @@
 - [ ] Verify 82 settled games, 74 original and 8 recovered, ordered display hash ab62ada9e2eed1080c8182af0e5ceebb. Preserve and investigate any legitimate newer entries. Never delete data to satisfy the baseline.
 - [ ] Pause the existing file refresh, legacy settlement and all external writers. Inspect running and queued jobs. Hold the shared writer lock for each approved maintenance operation. Do not assume an unrelated writer honors it.
 - [ ] Confirm separate least-privilege app, ingest, reconcile, player-ingest and predict logins using read-only transactions, the correct pooler and database, TLS verify-full, no inherited administrative rights and no app writes. Verify monitor ownership, failure alerts and recovery routing without exposing secrets.
-- [ ] Keep the six repository variables beginning COURTVISION_ off or unset for FILE_WRITES, SCHEDULED_WRITES, COORDINATED_WORKERS, CANONICAL_SETTLEMENT, VERIFIED_PLAYER_STATS and AUTOMATIC_PREDICTIONS. Keep database switches off.
+- [ ] Keep the file-only NBA_FILE_WRITES variable off and the five repository variables beginning COURTVISION_ off or unset for SCHEDULED_WRITES, COORDINATED_WORKERS, CANONICAL_SETTLEMENT, VERIFIED_PLAYER_STATS and AUTOMATIC_PREDICTIONS. Keep database switches off.
 
 ## 2. Stage the reviewed release
 
@@ -28,7 +28,7 @@
 
 - [ ] During a genuine pregame window, refresh today's slate. Run automation-preflight.yml on main with the app role, a future scheduled game and a receipt under ten minutes old. Require every check to pass. A secret-presence check alone cannot validate a login. Stop on SQL error, wrong SHA, wrong project, missing or stale coverage or history mismatch.
 - [ ] Only after authorization, enable canonical reconciliation and player statistics in the database, leaving automatic publication and the scheduler off. Verify the matching app configuration. Run scripts/generate_predictions.py without --apply under the prediction role. Check would_publish, real pregame status, dated team inputs, prior-day samples, roster provenance and explicit exceptions. Recheck the receipt and project before continuing.
-- [ ] After sign-off, enable database prediction publication and align the application and worker flags. Set the four stage variables COORDINATED_WORKERS, CANONICAL_SETTLEMENT, VERIFIED_PLAYER_STATS and AUTOMATIC_PREDICTIONS with the COURTVISION_ prefix. Set COURTVISION_SCHEDULED_WRITES last. Leave COURTVISION_FILE_WRITES off unless separately approved. Never rerun a past scheduled write.
+- [ ] After sign-off, enable database prediction publication and align the application and worker flags. Set the four stage variables COORDINATED_WORKERS, CANONICAL_SETTLEMENT, VERIFIED_PLAYER_STATS and AUTOMATIC_PREDICTIONS with the COURTVISION_ prefix. Set COURTVISION_SCHEDULED_WRITES last. Leave NBA_FILE_WRITES off unless separately approved. Never rerun a past scheduled write.
 - [ ] Observe one complete cycle within its 14-minute timeout. Check lock ownership, four stage outcomes, immutable manifests, one row per game, created_at strictly before tipoff, rejected players, and monitor success. Investigate incomplete or failed stages. Watch for a run stuck over 20 minutes or missing for 40 minutes.
 - [ ] After an official final and the settlement delay, verify a single settled winner, unmodified original inputs and idempotent retries. Compare the original historical cohort separately once new forecasts exist.
 

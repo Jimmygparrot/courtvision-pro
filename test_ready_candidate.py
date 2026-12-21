@@ -80,8 +80,11 @@ def test_integrated_forward_cycle(owner, server, monkeypatch):
         data["gameTimeUTC"] = past["tipoff_utc"].isoformat()
         result = players.run(ing, "2026-27", [TATUM, 9999999], True, now=now, today=day,
                              fetch=lambda _: (data, "fixture"))
-        assert result["coverage"]["players_ready"] == 10
-    assert not owner.execute("SELECT ready FROM nba_player_coverage WHERE player_id=9999999").fetchone()["ready"]
+        assert result["coverage"]["players_ready"] == 11
+    # Verified absence is meaningful on the dashboard but cannot support a prediction.
+    assert owner.execute("SELECT ready FROM nba_player_coverage WHERE player_id=9999999").fetchone()["ready"]
+    with role_connection(server, "courtvision_predict") as pred:
+        assert worker.player_input(pred, target, 9999999, BOS, "No sample", now, "test") is None
     with pytest.raises(psycopg.errors.CheckViolation):
         owner.execute("UPDATE nba_player_game_lines SET disposition='zero_duration',seconds=0,"
                       "stats='{}',reason='unverified' WHERE player_id=%s", (TATUM,))

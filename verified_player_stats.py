@@ -294,7 +294,7 @@ def publish_coverage(connection, season, start, today, now, player_ids):
                     through = day
                 windows[sample_start] = (expected, missing, uncovered, through, sources)
             expected, missing, uncovered, through, sources = windows[sample_start]
-            ready = (bool(sample) and not missing and not uncovered and through is not None
+            ready = (not missing and not uncovered and through is not None
                      and (player_id not in held or held[player_id] < sample_start))
             records.append(
                 (season, player_id, sample_start, through, now, now if ready else None,

@@ -39,7 +39,7 @@ jobs:
         id: mode
         shell: bash
         env:
-          FILE_WRITES: ${{ vars.COURTVISION_FILE_WRITES }}
+          FILE_WRITES: ${{ vars.NBA_FILE_WRITES }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           mode=dry-run
