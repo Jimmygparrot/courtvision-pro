@@ -17,13 +17,13 @@ jobs:
       - name: Validate approved revision
         env:
           SHA: ${{ vars.COURTVISION_WORKER_SHA }}
-        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ && "$SHA" == "abcd3602f6319f63a6e55031d221a98c2dbfb6c3" ]]'
+        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ && "$SHA" == "c57acfc9f52f0f731dd1f446f4e1f819b8ec638c" ]]'
       - uses: actions/checkout@v4
         with:
           ref: ${{ vars.COURTVISION_WORKER_SHA }}
           persist-credentials: false
       - name: Verify checked out worker
-        run: test "$(git rev-parse HEAD)" = "abcd3602f6319f63a6e55031d221a98c2dbfb6c3"
+        run: test "$(git rev-parse HEAD)" = "c57acfc9f52f0f731dd1f446f4e1f819b8ec638c"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"

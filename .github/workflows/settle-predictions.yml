@@ -18,7 +18,7 @@ jobs:
       - name: Validate approved revision
         env:
           SHA: ${{ vars.COURTVISION_WORKER_SHA }}
-        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ && "$SHA" == "abcd3602f6319f63a6e55031d221a98c2dbfb6c3" ]]'
+        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ && "$SHA" == "c57acfc9f52f0f731dd1f446f4e1f819b8ec638c" ]]'
       - uses: actions/checkout@v4
         with:
           ref: ${{ vars.COURTVISION_WORKER_SHA }}

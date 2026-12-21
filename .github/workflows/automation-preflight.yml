@@ -26,6 +26,7 @@ jobs:
           HAS_PREDICT_DB_PASSWORD: ${{ secrets.COURTVISION_PREDICT_DB_PASSWORD != '' }}
           HAS_HEALTHCHECK_URL: ${{ secrets.COURTVISION_HEALTHCHECK_URL != '' }}
           WORKER_SHA: ${{ vars.COURTVISION_WORKER_SHA }}
+          FLAG_FILE_WRITES: ${{ vars.COURTVISION_FILE_WRITES }}
           FLAG_SCHEDULED_WRITES: ${{ vars.COURTVISION_SCHEDULED_WRITES }}
           FLAG_COORDINATED_WORKERS: ${{ vars.COURTVISION_COORDINATED_WORKERS }}
           FLAG_AUTOMATIC_PREDICTIONS: ${{ vars.COURTVISION_AUTOMATIC_PREDICTIONS }}
@@ -44,7 +45,7 @@ jobs:
                   if k.startswith('FLAG_'): print('AUDIT',k,'unset' if not v else 'enabled' if v.lower()=='true' else 'not_enabled')
               for k in ('HOST','PORT','NAME','USER','PASSWORD','SSLROOTCERT_PEM'):
                   print('AUDIT','DB_'+k,'present' if os.environ.get('CV_'+k) else 'absent')
-              config_ok = os.environ.get('WORKER_SHA') == 'abcd3602f6319f63a6e55031d221a98c2dbfb6c3'
+              config_ok = os.environ.get('WORKER_SHA') == 'c57acfc9f52f0f731dd1f446f4e1f819b8ec638c'
               config_ok &= all(v.lower()=='true' for k,v in os.environ.items() if k.startswith('HAS_'))
               config_ok &= all(v.lower() in ('','false') for k,v in os.environ.items() if k.startswith('FLAG_'))
               if not all((host,user,password,ca)):
@@ -99,6 +100,11 @@ jobs:
                       "reconcile":"has_function_privilege('courtvision_reconcile','public.reconcile_nba_game(text,text,text,text,integer,integer)','EXECUTE')",
                       "restricted":"(SELECT count(*)=5 AND bool_and(rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit OR EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid))) FROM pg_roles r WHERE rolname IN ('courtvision_ingest','courtvision_reconcile','courtvision_player_ingest','courtvision_predict','courtvision_app'))",
                       "player_start":"(SELECT coverage_start < (now() AT TIME ZONE 'America/New_York')::date FROM public.nba_player_stats_config)",
+                      "migration_07":"EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.nba_player_game_lines'::regclass AND conname='nba_player_game_lines_check' AND convalidated AND pg_get_constraintdef(oid) LIKE '%zero_duration%')",
+                      "audited_starts":"(SELECT r.coverage_start=date '2026-10-20' AND p.coverage_start=r.coverage_start FROM public.nba_reconciliation_config r CROSS JOIN public.nba_player_stats_config p)",
+                      "prior_dates":"(SELECT count(*)=(now() AT TIME ZONE 'America/New_York')::date-date '2026-10-20' FROM public.nba_player_verified_days WHERE game_date>=date '2026-10-20' AND game_date<(now() AT TIME ZONE 'America/New_York')::date)",
+                      "prior_boxes":"NOT EXISTS(SELECT FROM public.nba_expected_player_boxes g LEFT JOIN public.nba_player_boxes b USING(game_id) WHERE g.game_id LIKE '00226%' AND (g.tipoff_utc AT TIME ZONE 'America/New_York')::date<(now() AT TIME ZONE 'America/New_York')::date AND (g.disputed OR b.state IS DISTINCT FROM 'verified'))",
+                      "samples":"EXISTS(SELECT FROM public.nba_player_coverage WHERE season='2026-27' AND ready AND sample_games>0 AND verified_through>=(now() AT TIME ZONE 'America/New_York')::date-1 AND checked_at>now()-interval '12 hours' AND checked_at<=now())",
                       "empty_workers":"NOT EXISTS(SELECT 1 FROM public.nba_worker_runs)",
                       "empty_generation":"NOT EXISTS(SELECT 1 FROM public.nba_prediction_runs)"}.items():
                       stmt="BEGIN READ ONLY; SET LOCAL statement_timeout='4s'; SELECT ("+query+"); ROLLBACK;"
