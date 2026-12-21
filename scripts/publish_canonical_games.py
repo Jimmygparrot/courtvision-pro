@@ -1,6 +1,7 @@
 """Publish Phase 1's verified schedule using the restricted ingestion role."""
 
 import argparse
+import os
 from pathlib import Path
 import sys
 
@@ -23,6 +24,8 @@ def main(argv=None):
     ))
     parser.add_argument("--apply", action="store_true", help="Write to the configured game database.")
     args = parser.parse_args(argv)
+    if args.apply and os.getenv("GITHUB_ACTIONS") == "true":
+        parser.error("GitHub database writes require the coordinated worker")
     try:
         rows = pd.read_csv(args.schedule, dtype=str, keep_default_na=False)
         if not set(canonical_schedule.REQUIRED + canonical_schedule.EXTRA) <= set(rows):

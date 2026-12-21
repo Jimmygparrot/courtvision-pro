@@ -3,30 +3,30 @@ name: Run coordinated NBA workers
 on:
   schedule:
     - cron: "5,20,35,50 * * * *"
-  workflow_dispatch:
-    inputs:
-      apply:
-        description: "Apply writes (default is read-only preview)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ vars.COURTVISION_COORDINATED_WORKERS != 'true' && github.workflow || 'courtvision-production-writers' }}
+  group: courtvision-production-writers
   cancel-in-progress: false
 
 jobs:
   coordinated:
-    if: vars.COURTVISION_COORDINATED_WORKERS == 'true'
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.COURTVISION_SCHEDULED_WRITES == 'true' && vars.COURTVISION_COORDINATED_WORKERS == 'true' && vars.COURTVISION_CANONICAL_SETTLEMENT == 'true' && vars.COURTVISION_VERIFIED_PLAYER_STATS == 'true' && vars.COURTVISION_AUTOMATIC_PREDICTIONS == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 14
     steps:
+      - name: Require an approved immutable worker revision
+        env:
+          SHA: ${{ vars.COURTVISION_WORKER_SHA }}
+        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ && "$SHA" == "abcd3602f6319f63a6e55031d221a98c2dbfb6c3" ]]'
       - uses: actions/checkout@v4
         with:
-          ref: integration/postgres-on-live
+          ref: ${{ vars.COURTVISION_WORKER_SHA }}
           persist-credentials: false
+      - name: Verify checked out worker
+        run: test "$(git rev-parse HEAD)" = "abcd3602f6319f63a6e55031d221a98c2dbfb6c3"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
@@ -34,8 +34,10 @@ jobs:
       - name: Run ordered workers
         id: workers
         env:
-          APPLY_INPUT: ${{ inputs.apply }}
-          EVENT_NAME: ${{ github.event_name }}
+          COURTVISION_WORKER_SHA: ${{ vars.COURTVISION_WORKER_SHA }}
+          COURTVISION_SCHEDULED_WRITES: ${{ vars.COURTVISION_SCHEDULED_WRITES }}
+          COURTVISION_COORDINATED_WORKERS: ${{ vars.COURTVISION_COORDINATED_WORKERS }}
+          COURTVISION_HEALTHCHECK_URL: ${{ secrets.COURTVISION_HEALTHCHECK_URL }}
           COURTVISION_CANONICAL_SETTLEMENT: ${{ vars.COURTVISION_CANONICAL_SETTLEMENT }}
           COURTVISION_VERIFIED_PLAYER_STATS: ${{ vars.COURTVISION_VERIFIED_PLAYER_STATS }}
           COURTVISION_AUTOMATIC_PREDICTIONS: ${{ vars.COURTVISION_AUTOMATIC_PREDICTIONS }}
@@ -65,29 +67,21 @@ jobs:
           COURTVISION_PREDICT_DB_PASSWORD: ${{ secrets.COURTVISION_PREDICT_DB_PASSWORD }}
         run: |
           export COURTVISION_CODE_VERSION="$(git rev-parse HEAD)"
-          args=(--json "$RUNNER_TEMP/coordinated-run.json")
-          if [ "$EVENT_NAME" = schedule ] || [ "$APPLY_INPUT" = true ]; then
-            args+=(--apply)
-          fi
-          python scripts/run_coordinated_workers.py "${args[@]}"
+          python scripts/run_coordinated_workers.py --apply --json "$RUNNER_TEMP/coordinated-run.json"
       - name: Signal external uptime monitor
-        if: always() && github.event_name == 'schedule'
+        if: always()
         env:
           HEALTHCHECK_URL: ${{ secrets.COURTVISION_HEALTHCHECK_URL }}
           WORKER_OUTCOME: ${{ steps.workers.outcome }}
         run: |
-          if [[ "$HEALTHCHECK_URL" != https://* ]]; then
-            echo "::error::Missing HTTPS COURTVISION_HEALTHCHECK_URL"
+          if [[ ! "$HEALTHCHECK_URL" =~ ^https://hc-ping\.com/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/?$ ]]; then
+            echo "::error::Missing or invalid heartbeat configuration"
             exit 1
           fi
           url="${HEALTHCHECK_URL%/}"
-          if [ "$WORKER_OUTCOME" != success ]; then
-            url="$url/fail"
-          fi
-          if ! curl --silent --output /dev/null --fail --max-time 8 --retry 2 --retry-max-time 20 "$url"; then
-            echo "::error::External monitoring notification failed"
-            exit 1
-          fi
+          if [ "$WORKER_OUTCOME" != success ]; then url="$url/fail"; fi
+          code=$(curl -q --silent --output /dev/null --write-out '%{http_code}' --max-time 8 --retry 2 --retry-max-time 20 "$url") || exit 1
+          [[ "$code" =~ ^2[0-9][0-9]$ ]] || { echo "::error::Heartbeat rejected"; exit 1; }
       - name: Upload worker readiness report
         if: always()
         uses: actions/upload-artifact@v4

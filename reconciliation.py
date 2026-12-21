@@ -4,8 +4,10 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
+from reviewed_finals import reviewed_delay
 import espn_results
 import slate_ingestion
+import worker_safety
 
 SETTLE_DELAY = timedelta(minutes=90)
 OVERDUE_DAYS = 2
@@ -78,6 +80,10 @@ def valid_scores(home, away):
 def evidence(game, event, now):
     """Validate both provider identities and scores before proposing a result."""
     if event and (event["id"] != game["espn_event_id"]
+                  or ("start_utc" in event and event["start_utc"] != game["tipoff_utc"]
+                      and not reviewed_delay(game["game_id"], game["tipoff_utc"],
+                                             game["home_team_id"], game["away_team_id"],
+                                             game["status"], game["home_score"], game["away_score"], event))
                   or event["key"] != (game["home_team_id"], game["away_team_id"])):
         return "mapping_mismatch", None
     if game["status"] in {"canceled", "postponed"}:
@@ -134,8 +140,11 @@ def read_scoreboard(day, fetch):
         payload = fetch(day)
         parsed, rejected = espn_results._parse_events(payload, espn_results._team_lookup(), day)
         issues = len(rejected)
+        counts = Counter(event["id"] for event in parsed)
+        pairs = Counter(event["key"] for event in parsed)
         for event in parsed:
-            if event["date"] != day or event["id"] in events:
+            if (event["date"] != day or counts[event["id"]] != 1
+                    or pairs[event["key"]] != 1 or not event["provider_id"]):
                 issues += 1
             else:
                 events[event["id"]] = event
@@ -151,9 +160,13 @@ def on_day(connection, day, games, checked, apply, now, scoreboard):
         event["id"] not in expected and event["status"] not in espn_results.NOT_PLAYED_STATUSES
         for event in events.values()
     )
+    invalid_feed = bool(issues)
     states = {}
     for game in games:
-        if provider_unavailable and game["last_state"] in CONFLICTS:
+        if (invalid_feed and game["status"] not in {"canceled", "postponed"}
+                and game["espn_event_id"] and game["espn_event_id"] not in events):
+            state, facts = "mapping_mismatch", None
+        elif provider_unavailable and game["last_state"] in CONFLICTS:
             state, facts = game["last_state"], None
         else:
             state, facts = evidence(game, events.get(game["espn_event_id"]), now)
@@ -216,9 +229,11 @@ def run(connection, apply, today, now, since=None, fetch=None):
     states, unavailable = {}, []
     for day in days:
         board = read_scoreboard(day, fetch)
+        if apply:
+            worker_safety.check_lease()
         with connection.transaction():
             if ready is not None and day not in ready:
-                board = (board[0], board[1] + 1, board[2])
+                board = ({}, board[1] + 1, board[2])
             updates, failed = on_day(connection, day, by_day[day], checked, apply, now, board)
         states.update(updates)
         if failed:
@@ -238,9 +253,13 @@ def run(connection, apply, today, now, since=None, fetch=None):
             "team_mismatch", "unverified_recovered"
         }:
             state = issue
+        if state == "ready" and ready is not None and game["game_date"] not in ready:
+            state = "unverified_schedule"
         if state == "ready" and since and p["game_date"].isoformat() < since:
             state = "outside_scope"
         if state == "ready":
+            if apply:
+                worker_safety.check_lease()
             state = (
                 connection.execute(
                     "SELECT public.settle_canonical_prediction(%s,%s) AS state",

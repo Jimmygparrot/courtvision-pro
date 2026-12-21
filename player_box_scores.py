@@ -6,6 +6,7 @@ import re
 
 import requests
 
+from reviewed_finals import ZERO_REASON
 from canonical_schedule import NBA_TEAMS, NEXT_DATA
 
 SOURCE = "NBA.com final box score"
@@ -92,6 +93,22 @@ def player_line(player, team_id, inactive=False):
             "reason": "", "seconds": time, "stats": stats}
 
 
+def official_line(game, payload, player, team_id):
+    # Accept only the reviewed zero-clock appearance with an unchanged final box.
+    stats = player.get("statistics")
+    if (game["game_id"] == "0022600309" and team_id == "1610612740"
+            and player.get("personId") == 201599 and player.get("comment") == ""
+            and payload.get("gameTimeUTC") == "2026-11-29T23:00:00Z" and payload["period"] == 4
+            and (game["home_team_id"], game["away_team_id"]) == ("1610612757", "1610612740")
+            and (game["home_score"], game["away_score"]) == (112, 109)
+            and isinstance(stats, dict) and stats.get("minutes") == "0:00"
+            and set(stats) == {"minutes", *STAT_KEYS.values()}
+            and all(type(stats[k]) in (int, float) and stats[k] == 0 for k in STAT_KEYS.values())):
+        return dict(player_id=201599, team_id=team_id, disposition="zero_duration",
+                    reason=ZERO_REASON, seconds=0.0, stats={})
+    return player_line(player, team_id)
+
+
 def verify_box(game, payload):
     """Require both full team rotations and exact final scoring totals."""
     if str(payload["gameId"]) != game["game_id"] or str(payload["gameStatus"]) != "3":
@@ -111,7 +128,7 @@ def verify_box(game, payload):
         scores.append(score)
         if game[f"{side}_score"] is not None and game[f"{side}_score"] != score:
             raise BoxScoreError("The NBA box score conflicts with the canonical result")
-        active = [player_line(p, team_id) for p in team["players"]]
+        active = [official_line(game, payload, p, team_id) for p in team["players"]]
         played = [line for line in active if line["disposition"] == "played"]
         if (len(played) < 5 or abs(sum(p["seconds"] for p in played) - required_time) > len(played)
                 or sum(p["stats"]["PTS"] for p in played) != score
