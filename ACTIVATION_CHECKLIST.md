@@ -13,7 +13,7 @@
 
 ## 2. Stage the reviewed release
 
-- [ ] Preserve worker commit c57acfc9f52f0f731dd1f446f4e1f819b8ec638c as a reachable immutable GitHub object. Review the integration candidate separately from the main workflow branch. Do not squash away the pinned commit. If repinning, update the repository variable COURTVISION_WORKER_SHA and the four workflow pins together. Verify checkout SHA and run CI on the intended Linux runner with PostgreSQL 16.
+- [ ] Preserve worker commit 101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5 as a reachable immutable GitHub object. Review the integration candidate separately from the main workflow branch. Do not squash away the pinned commit. If repinning, update the repository variable COURTVISION_WORKER_SHA and the four workflow pins together. Verify checkout SHA and run CI on the intended Linux runner with PostgreSQL 16.
 - [ ] Confirm migrations 01 through 06 are installed and match the reviewed definitions. Apply only pending migrations in order under owner control. Migration 07 atomically replaces two checks, permits one reviewed zero-duration line and preserves the played and DNP checks. Validate grants, RLS, the clock guard and all database constraints in a restored copy first.
 - [ ] Promote the application to integration/postgres-on-live and only reviewed workflows to main. Confirm the former generation schedule is absent, standalone settlement is preview only, file writes remain off, watchdog uses read-only access and no other database writer can start.
 
