@@ -312,11 +312,13 @@ def test_postgres_cycle_serializes_and_persists_order_and_health(owner, pg, monk
         order.append(name)
         return payload
 
+    monkeypatch.setattr(cycle, "ensure_receipt", lambda *args: True)
     monkeypatch.setattr(slate, "backfill", ingestion)
     monkeypatch.setattr(reconciliation, "run", lambda *a, **k: result("settlement", {
         "incomplete": False, "results_confirmed_through": DAY.isoformat(),
         "results_through": DAY.isoformat(), "stuck": 0, "settled": 0,
     }))
+    owner.execute("UPDATE public.nba_player_stats_config SET coverage_start=%s,active=true", (OPENING,))
     monkeypatch.setattr(players, "run", lambda *a, **k: result("players", {"coverage": {}, "game_outcomes": {}}))
     monkeypatch.setattr(worker, "run", lambda *a, **k: result("prediction", {"state": "incomplete", "run_id": "fixture"}))
 

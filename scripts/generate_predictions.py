@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 
 import automatic_predictions
 import db
+import worker_safety
 import slate_ingestion
 
 
@@ -30,10 +31,14 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="Publish pregame snapshots.")
     parser.add_argument("--json", type=Path, help="Write the run report.")
     args = parser.parse_args(argv)
+    if args.apply and os.getenv("GITHUB_ACTIONS") == "true":
+        parser.error("GitHub database writes require the coordinated worker")
     try:
         settings = db.load_settings(secrets={}, role="courtvision_predict", prefix="COURTVISION_PREDICT_DB_")
         version = prediction_version()
         with db.connect(settings) as connection:
+            if not args.apply:
+                worker_safety.read_only(connection)
             if not slate_ingestion.installed(connection):
                 raise ValueError("Install migration 06 before running the scheduled prediction worker")
             with slate_ingestion.worker_lock(connection, lambda: db.connect(settings), args.apply):

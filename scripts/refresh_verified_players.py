@@ -1,6 +1,7 @@
 """Refresh validated NBA box scores on the scheduled worker, independent of Streamlit."""
 
 import argparse
+import os
 from datetime import date
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ if str(ROOT) not in sys.path:
 import pandas as pd
 
 import db
+import worker_safety
 from nba_stats import CURRENT_SEASON, prepare_player_directory
 import verified_player_stats
 from slate_ingestion import worker_lock
@@ -25,11 +27,15 @@ def main(argv=None):
     parser.add_argument("--recheck-from", type=date.fromisoformat, help="Reverify known finals from this ET date.")
     parser.add_argument("--json", type=Path, help="Save the report to this path.")
     args = parser.parse_args(argv)
+    if args.apply and os.getenv("GITHUB_ACTIONS") == "true":
+        parser.error("GitHub database writes require the coordinated worker")
     try:
         directory = prepare_player_directory(pd.read_csv(ROOT / "nba_players_teams.csv"))
         settings = db.load_settings(secrets={}, role="courtvision_player_ingest",
                                     prefix="COURTVISION_PLAYER_DB_")
         with db.connect(settings) as conn:
+            if not args.apply:
+                worker_safety.read_only(conn)
             with worker_lock(conn, lambda: db.connect(settings), args.apply):
                 report = verified_player_stats.run(
                     conn, CURRENT_SEASON, directory["id"].tolist(), args.apply,

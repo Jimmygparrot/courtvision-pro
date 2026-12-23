@@ -39,6 +39,7 @@ import pandas as pd  # noqa: E402
 import db  # noqa: E402
 import nba_predictions as nba  # noqa: E402
 import reconciliation
+import worker_safety
 from slate_ingestion import worker_lock  # noqa: E402
 
 STATUS_JSON = Path("data") / "settlement_status.json"
@@ -236,6 +237,8 @@ def run_canonical(apply, since, now, today, root, write_status, env, fetch):
         settings = db.load_settings(environ=env, secrets={}, role="courtvision_reconcile",
                                     prefix="COURTVISION_RECONCILE_DB_")
         with db.connect(settings) as connection:
+            if not apply:
+                worker_safety.read_only(connection)
             with worker_lock(connection, lambda: db.connect(settings), apply):
                 outcome.update(reconciliation.run(connection, apply, today, now, since, fetch))
         code = EXIT_INCOMPLETE if outcome["incomplete"] else EXIT_OK
@@ -326,6 +329,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     since = args.since.isoformat() if args.since else None
+    if args.apply and os.environ.get("GITHUB_ACTIONS") == "true":
+        parser.error("GitHub settlement writes require the coordinated worker")
     if not args.canonical_db:
         try:
             if db.canonical_settlement_active():

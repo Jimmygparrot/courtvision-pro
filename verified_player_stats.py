@@ -10,6 +10,8 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import worker_safety
+import sdv_boxes
 import requests
 from psycopg.types.json import Jsonb
 
@@ -99,6 +101,7 @@ CLAIM_SQL = """
 
 
 def claim(connection, game, now, recheck_from):
+    worker_safety.check_lease()
     token = uuid4()
     force = game["identity_changed"] or (recheck_from is not None and game["game_date"] >= recheck_from)
     row = connection.execute(
@@ -121,7 +124,29 @@ def checked_box(game, fetch):
         return None, None, f"Official NBA box unavailable ({type(error).__name__})"
 
 
+def verified_rotation(game, logs):
+    """Use a complete official box when the bulk feed cannot prove a rotation."""
+    if game["disputed"] or None in (game["home_score"], game["away_score"]):
+        return None, None, "Undisputed canonical scores required"
+    try:
+        return sdv_boxes.rotation(game, logs)
+    except (KeyError, TypeError, ValueError):
+        pass
+
+    def official(final):
+        payload, source = fetch_box(final)
+        if not isinstance(payload, dict) or not isinstance(payload.get("gameTimeUTC"), str):
+            raise BoxScoreError("Missing official box tipoff")
+        tip = datetime.fromisoformat(payload["gameTimeUTC"].replace("Z", "+00:00"))
+        if tip.tzinfo is None or tip != final["tipoff_utc"]:
+            raise BoxScoreError("Official box tipoff mismatch")
+        return payload, source
+
+    return checked_box(game, official)
+
+
 def publish_box(connection, game, token, result, now):
+    worker_safety.check_lease()
     lines, source, error = result
     game_id = game["game_id"]
     with connection.transaction():
@@ -215,7 +240,22 @@ def covered_days(connection, season, start, today):
     return days - {gap["tipoff_utc"].astimezone(EASTERN).date() for gap in gaps}
 
 
+def zero_duration_days(connection, season, start, end):
+    # No projection policy exists for an appearance without elapsed time.
+    # Hold only that player's affected windows, including cross-team samples.
+    rows = connection.execute("""
+        SELECT p.player_id, max(g.tipoff_utc) AS latest
+        FROM public.nba_player_game_lines p
+        JOIN public.nba_expected_player_boxes g USING (game_id)
+        WHERE p.disposition='zero_duration' AND substring(g.game_id,4,2)=%s
+          AND g.tipoff_utc >= %s AND g.tipoff_utc < %s
+        GROUP BY p.player_id
+    """, (season[2:4], boundary(start), boundary(end))).fetchall()
+    return {r["player_id"]: r["latest"].astimezone(EASTERN).date() for r in rows}
+
+
 def publish_coverage(connection, season, start, today, now, player_ids):
+    worker_safety.check_lease()
     with connection.transaction():
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         games = expected_games(connection, season, start, today)
@@ -234,6 +274,7 @@ def publish_coverage(connection, season, start, today, now, player_ids):
             if len(samples[row["player_id"]]) < 20:
                 samples[row["player_id"]].append(row)
         player_ids = set(player_ids) | set(samples)
+        held = zero_duration_days(connection, season, start, today + timedelta(days=1))
         windows = {}
         records = []
         for player_id in sorted(player_ids):
@@ -253,7 +294,8 @@ def publish_coverage(connection, season, start, today, now, player_ids):
                     through = day
                 windows[sample_start] = (expected, missing, uncovered, through, sources)
             expected, missing, uncovered, through, sources = windows[sample_start]
-            ready = not missing and not uncovered and through is not None
+            ready = (not missing and not uncovered and through is not None
+                     and (player_id not in held or held[player_id] < sample_start))
             records.append(
                 (season, player_id, sample_start, through, now, now if ready else None,
                  len(sample), expected, missing, uncovered,
@@ -262,7 +304,10 @@ def publish_coverage(connection, season, start, today, now, player_ids):
             )
         with connection.cursor() as cursor:
             cursor.executemany(COVERAGE_INSERT, records)
+        first_gap = next((d for d in scope if d not in days or lacking[d]), today)
+        through = first_gap - timedelta(days=1)
         return {
+            "verified_through": through.isoformat() if through >= start else None,
             "players_checked": len(records), "players_ready": sum(row[-1] for row in records),
             "missing_boxes": sum(lacking.values()), "unverified_days": sum(day not in days for day in scope),
         }
@@ -286,8 +331,20 @@ def run(connection, season, player_ids, apply=False, *, now=None, today=None, fe
     ]
     claims = [(game, token) for game, token in claims if token or not apply]
     outcomes = {}
+    logs = {}
+    if claims and fetch is None:
+        try:
+            logs = sdv_boxes.load(season, today)
+        except (sdv_boxes.SourceError, OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def check(game):
+        if fetch is not None:
+            return checked_box(game, fetch)
+        return verified_rotation(game, logs)
+
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
-        for (game, token), result in zip(claims, pool.map(lambda g: checked_box(g, fetch), (g for g, _ in claims))):
+        for (game, token), result in zip(claims, pool.map(check, (g for g, _ in claims))):
             outcomes[game["game_id"]] = (
                 publish_box(connection, game, token, result, now) if apply else
                 ("would_verify" if not result[-1] else "unavailable")
@@ -336,6 +393,7 @@ def read_sample(connection, player_id, season, now=None, *, pregame=False):
             )
         valid = (
             verified_sample and not missing and uncovered == 0
+            and player_id not in zero_duration_days(connection, season, start, end)
             and timedelta(0) <= now - metadata["checked_at"] < MAX_SAMPLE_AGE
             and start >= config["coverage_start"]
             and (len(sample) == 20 or start == config["coverage_start"])

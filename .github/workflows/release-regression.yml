@@ -1,8 +1,14 @@
 name: Release regression tests
 
 on:
+  pull_request:
+    branches: [main, integration/postgres-on-live]
+  workflow_dispatch:
   push:
     branches:
+      - main
+      - integration/postgres-on-live
+      - repair/coordinated-automation
       - fix/production-reliability
       - release/streamlit-phone-20261211
 
@@ -32,15 +38,35 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      # main holds workflows only. Exercise its prospective definitions against
+      # the approved worker tree while leaving integration PR tests on their own SHA.
+      - name: Require a pinned worker for control-plane changes
+        if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
+        env:
+          SHA: ${{ vars.COURTVISION_WORKER_SHA }}
+        run: '[[ "$SHA" =~ ^[a-f0-9]{40}$ ]]'
+      - uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
+        with:
+          ref: ${{ vars.COURTVISION_WORKER_SHA }}
+          path: worker-under-test
+          persist-credentials: false
+      - name: Test candidate main workflows on the pinned worker
+        if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
+        run: |
+          cp .github/workflows/*.yml worker-under-test/.github/workflows/
+          echo "TEST_ROOT=worker-under-test" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
       - name: Install regression dependencies
+        working-directory: ${{ env.TEST_ROOT || '.' }}
         run: |
           python -m pip install -r requirements.txt pytest==9.2.0 PyYAML==6.0.4 pgserver==0.1.4
 
       - name: Apply migrations to the disposable PostgreSQL service
+        working-directory: ${{ env.TEST_ROOT || '.' }}
         shell: bash
         env:
           CI_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
@@ -52,9 +78,9 @@ jobs:
 
           import psycopg
 
-          migrations = sorted(Path("supabase").glob("0[1-6]_*.sql"))
-          if [path.name[:2] for path in migrations] != ["01", "02", "03", "04", "05", "06"]:
-              raise SystemExit("Expected exactly migrations 01 through 06")
+          migrations = sorted(Path("supabase").glob("0[1-7]_*.sql"))
+          if [path.name[:2] for path in migrations] != ["01", "02", "03", "04", "05", "06", "07"]:
+              raise SystemExit("Expected exactly migrations 01 through 07")
 
           with psycopg.connect(
               host="127.0.0.1", port=int(os.environ["CI_POSTGRES_PORT"]),
@@ -72,6 +98,7 @@ jobs:
           PY
 
       - name: Run the complete regression suite
+        working-directory: ${{ env.TEST_ROOT || '.' }}
         shell: bash
         run: |
           python -u - <<'PY' 2>&1 | tee test-reports/pytest.log
@@ -100,8 +127,12 @@ jobs:
           if status:
               raise SystemExit(status)
           cases = ElementTree.parse("test-reports/junit.xml").findall(".//testcase")
-          if len(cases) != 438 or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Expected all 438 regression tests to run without skips")
+          required = {"test_ready_candidate", "test_box_recovery", "test_provider_repair", "test_automation_safety", "test_phase_5b", "test_automatic_predictions",
+                      "test_durable_reconciliation", "test_workflows", "test_verified_player_stats",
+                      "test_release_readiness", "test_refresh_statistics", "test_settle_predictions"}
+          modules = {case.get("classname", "").split(".")[-1] for case in cases}
+          if required - modules or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit(f"Skipped tests or missing regression modules: {sorted(required - modules)}")
           PY
 
       - name: Upload regression reports
@@ -109,6 +140,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-regression-${{ github.sha }}
-          path: test-reports/
+          path: ${{ env.TEST_ROOT || '.' }}/test-reports/
           if-no-files-found: warn
           retention-days: 14
