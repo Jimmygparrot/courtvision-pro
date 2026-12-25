@@ -1,0 +1,58 @@
+name: CourtVision schedule preview
+on:
+  push:
+    branches: ['audit/cv-preview-64538c46bb']
+    paths: ['.github/workflows/cv-ingest-preview.yml']
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          test "$(git rev-parse HEAD)" = "101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5"
+          python -m pip install pandas==2.3.3 requests nba_api==1.12.0 'psycopg[binary]==3.3.9'
+      - name: Verify restricted connection and compare today's games without writing
+        env:
+          COURTVISION_INGEST_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_INGEST_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_INGEST_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_INGEST_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_INGEST_DB_USER: ${{ secrets.COURTVISION_INGEST_DB_USER }}
+          COURTVISION_INGEST_DB_PASSWORD: ${{ secrets.COURTVISION_INGEST_DB_PASSWORD }}
+        run: |
+          python - <<'PY'
+          from datetime import datetime
+          from collections import Counter
+          import db, worker_safety, slate_ingestion as s
+          day = datetime.now(s.EASTERN).date()
+          try:
+              cfg = db.load_settings(secrets={}, role='courtvision_ingest', prefix='COURTVISION_INGEST_DB_')
+              if cfg.user != 'courtvision_ingest.awpkooaanwzdkhtoeekr' or cfg.host != 'aws-0-us-east-2.pooler.supabase.com' or cfg.port != 5432 or cfg.dbname != 'postgres':
+                  raise SystemExit('CV_CHECK unexpected database target')
+              with db.connect(cfg) as conn:
+                  worker_safety.read_only(conn)
+                  if not conn.execute("select current_user='courtvision_ingest' as ok").fetchone()['ok']:
+                      raise SystemExit('CV_CHECK unexpected role')
+                  print('CV_CHECK importer login and read-only mode OK', day)
+                  total = conn.execute("select count(*) as n from public.nba_games where (tipoff_utc at time zone 'America/New_York')::date=%s", (day,)).fetchone()['n']
+                  inventory = s.verified_inventory(conn,day,day)
+              receipt, reason = s.read_day(day,s.canonical.fetch_games_page,s.espn_results.fetch_scoreboard,inventory.get(day,{}))
+              games = receipt[1] if receipt else {}
+              print('CV_CHECK stored', total, 'verified',len(games),'result',reason)
+              print('CV_CHECK states',dict(Counter(g['gameStatus'] for g in games.values())))
+              if not receipt or reason not in ('verified_espn_slate','verified_nba_slate','confirmed_no_games'):
+                  raise SystemExit('CV_CHECK review schedule before activation')
+              if day.isoformat() == '2026-12-25' and len(games) != 5:
+                  raise SystemExit('CV_CHECK expected five Christmas games')
+          except Exception as exc:
+              raise SystemExit('CV_CHECK failed: '+type(exc).__name__+' '+str(getattr(exc,'category',''))) from None
+          PY
