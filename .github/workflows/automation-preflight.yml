@@ -45,7 +45,7 @@ jobs:
                   if k.startswith('FLAG_'): print('AUDIT',k,'unset' if not v else 'enabled' if v.lower()=='true' else 'not_enabled')
               for k in ('HOST','PORT','NAME','USER','PASSWORD','SSLROOTCERT_PEM'):
                   print('AUDIT','DB_'+k,'present' if os.environ.get('CV_'+k) else 'absent')
-              config_ok = os.environ.get('WORKER_SHA') == 'c57acfc9f52f0f731dd1f446f4e1f819b8ec638c'
+              config_ok = os.environ.get('WORKER_SHA') == '101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5'
               config_ok &= all(v.lower()=='true' for k,v in os.environ.items() if k.startswith('HAS_'))
               config_ok &= all(v.lower() in ('','false') for k,v in os.environ.items() if k.startswith('FLAG_'))
               if not all((host,user,password,ca)):
