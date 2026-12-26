@@ -1,7 +1,6 @@
 name: CourtVision Dec 25 schedule import
 on:
-  schedule:
-    - cron: '*/10 * 25-26 12 *'
+  workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
@@ -9,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   import-day:
-    if: github.repository == 'Jimmygparrot/courtvision-pro' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && github.run_attempt == 1 && vars.CV_IMPORT_DEC25_SHA == github.sha
+    if: github.repository == 'Jimmygparrot/courtvision-pro' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && vars.CV_IMPORT_DEC25_SHA == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -83,7 +82,7 @@ jobs:
 
           def run():
               env = os.environ
-              require(env['GITHUB_EVENT_NAME']=='schedule' and env['GITHUB_REF']=='refs/heads/main'
+              require(env['GITHUB_EVENT_NAME']=='workflow_dispatch' and env['GITHUB_REF']=='refs/heads/main'
                       and env['GITHUB_REPOSITORY']=='Jimmygparrot/courtvision-pro'
                       and env['GITHUB_RUN_ATTEMPT']=='1' and env['APPROVED']==env['GITHUB_SHA']
                       and env['PIN']=='101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5', 'admission')
