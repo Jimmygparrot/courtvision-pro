@@ -1,0 +1,196 @@
+name: CourtVision December readiness catch-up
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        required: true
+        default: preview
+        options: [preview, schedules, results, players]
+permissions:
+  contents: read
+concurrency:
+  group: courtvision-production-writers
+  cancel-in-progress: false
+jobs:
+  import-day:
+    if: github.repository == 'Jimmygparrot/courtvision-pro' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && (inputs.mode == 'preview' || vars.CV_CATCHUP_SHA == github.sha)
+    runs-on: ubuntu-latest
+    timeout-minutes: 13
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          test "$(git rev-parse HEAD)" = "101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5"
+          test "$(date -u +%Y)" = "2026"
+          python -m pip install pandas==2.3.3 requests nba_api==1.12.0 'psycopg[binary]==3.3.9'
+      - name: Bounded December maintenance
+        env:
+          MODE: ${{ inputs.mode }}
+          COURTVISION_RECONCILE_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_RECONCILE_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_RECONCILE_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_RECONCILE_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_RECONCILE_DB_USER: ${{ secrets.COURTVISION_RECONCILE_DB_USER }}
+          COURTVISION_RECONCILE_DB_PASSWORD: ${{ secrets.COURTVISION_RECONCILE_DB_PASSWORD }}
+          COURTVISION_PLAYER_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_PLAYER_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_PLAYER_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_PLAYER_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_PLAYER_DB_USER: ${{ secrets.COURTVISION_PLAYER_DB_USER }}
+          COURTVISION_PLAYER_DB_PASSWORD: ${{ secrets.COURTVISION_PLAYER_DB_PASSWORD }}
+          APPROVED: ${{ vars.CV_CATCHUP_SHA }}
+          PIN: ${{ vars.COURTVISION_WORKER_SHA }}
+          FILE_WRITES: ${{ vars.NBA_FILE_WRITES }}
+          SCHEDULED_WRITES: ${{ vars.COURTVISION_SCHEDULED_WRITES }}
+          COORDINATED_WORKERS: ${{ vars.COURTVISION_COORDINATED_WORKERS }}
+          CANONICAL_SETTLEMENT: ${{ vars.COURTVISION_CANONICAL_SETTLEMENT }}
+          VERIFIED_PLAYER_STATS: ${{ vars.COURTVISION_VERIFIED_PLAYER_STATS }}
+          AUTOMATIC_PREDICTIONS: ${{ vars.COURTVISION_AUTOMATIC_PREDICTIONS }}
+          COURTVISION_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_DB_USER: ${{ secrets.COURTVISION_DB_USER }}
+          COURTVISION_DB_PASSWORD: ${{ secrets.COURTVISION_DB_PASSWORD }}
+          COURTVISION_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+          COURTVISION_INGEST_DB_HOST: ${{ secrets.COURTVISION_DB_HOST }}
+          COURTVISION_INGEST_DB_PORT: ${{ secrets.COURTVISION_DB_PORT }}
+          COURTVISION_INGEST_DB_NAME: ${{ secrets.COURTVISION_DB_NAME }}
+          COURTVISION_INGEST_DB_USER: ${{ secrets.COURTVISION_INGEST_DB_USER }}
+          COURTVISION_INGEST_DB_PASSWORD: ${{ secrets.COURTVISION_INGEST_DB_PASSWORD }}
+          COURTVISION_INGEST_DB_SSLROOTCERT_PEM: ${{ secrets.COURTVISION_DB_SSLROOTCERT_PEM }}
+        run: |
+          python - <<'PY'
+          from datetime import date
+          import os
+          import db
+          import worker_safety as safety
+          import slate_ingestion as slate
+          from scripts.run_coordinated_workers import connect
+
+          from datetime import timedelta
+          import reconciliation as rec
+          import verified_player_stats as stats
+          from scripts.run_coordinated_workers import prepare_player_directory, CURRENT_SEASON, pd
+          mode = os.environ['MODE']
+          first = date(2026,12,24)
+
+          def require(ok, label):
+              if not ok:
+                  raise SystemExit('CV_CHECK stopped: ' + label)
+
+          def baseline(app):
+              check = app.execute('''
+                  SELECT current_user='courtvision_app' AND current_database()='postgres'
+                    AND NOT (SELECT active FROM public.nba_prediction_config)
+                    AND NOT (SELECT active FROM public.nba_player_stats_config)
+                    AND (SELECT enforce_canonical FROM public.nba_reconciliation_config)=%s
+                    AND count(*)=151 AND count(*) FILTER (WHERE correct)=90
+                    AND md5(string_agg(to_jsonb(h)::text,'|' ORDER BY game_id,source))=
+                    'bc79d87db88e1191d4ffd4e37d68aabe' AS ok
+                  FROM public.prediction_history_display h
+              ''', (mode=='results',)).fetchone()
+              require(check['ok'], 'history or switches')
+
+          def run():
+              env = os.environ
+              require(env['GITHUB_EVENT_NAME']=='workflow_dispatch' and env['GITHUB_REF']=='refs/heads/main'
+                      and env['GITHUB_REPOSITORY']=='Jimmygparrot/courtvision-pro'
+                      and env['GITHUB_RUN_ATTEMPT']=='1' and (mode=='preview' or env['APPROVED']==env['GITHUB_SHA'])
+                      and env['PIN']=='101d09e19de1a9af8027a03d4ffcb8cdbfbe7fc5', 'admission')
+              require(all(env[k].lower() in ('','false') for k in (*safety.SWITCHES,'FILE_WRITES')), 'other writers')
+              settings = db.load_settings(secrets={})
+              safety.validate_target(settings)
+              with db.connect(settings) as app, connect('ingestion') as writer:
+                  safety.read_only(app)
+                  app.execute("SET TIME ZONE 'UTC'")
+
+                  require(mode in ('preview','schedules','results','players'), 'mode')
+                  preview = mode == 'preview'
+                  if preview:
+                      safety.read_only(writer)
+                  else:
+                      writer.autocommit = True
+                  require(slate.installed(writer), 'schema')
+                  with slate.worker_lock(writer,lambda:connect('ingestion'),not preview):
+                      baseline(app)
+                      row = writer.execute("""SELECT current_user AS who, clock_timestamp() AS stamp,
+                          (clock_timestamp() AT TIME ZONE 'America/New_York')::date AS today,
+                          NOT EXISTS(SELECT FROM public.nba_worker_runs WHERE finished_at IS NULL) AS idle""").fetchone()
+                      today = row['today']
+                      require(row['who']=='courtvision_ingest' and row['idle'], 'ingestion role or active cycle')
+                      require(date(2026,12,25)<=today<=date(2026,12,27), 'outside December maintenance window')
+                      days = [first+timedelta(days=i) for i in range((today-first).days+1)]
+                      if preview or mode=='schedules':
+                          inventory = slate.verified_inventory(writer,first,today)
+                          with writer.transaction():
+                              for d in days[1:]:
+                                  saved=inventory.get(d,{})
+                                  receipt, reason=slate.read_day(d,slate.canonical.fetch_games_page,
+                                                                slate.espn_results.fetch_scoreboard,saved)
+                                  print('CV_CHECK schedule',d,reason)
+                                  require(receipt and reason in ('verified_nba_slate','verified_espn_slate'), 'provider match')
+                                  board, games=receipt
+                                  require(games and set(board)==set(games) and set(saved)<=set(games), 'inventory')
+                                  if d==date(2026,12,25):
+                                      require(set(games)=={f'00226000{i}' for i in range(10,15)}, 'Dec 25 IDs')
+                                  for gid,g in games.items():
+                                      require(g.get('espn_event_id') and g['gameStatus'] in ('scheduled','live','final'), 'identity')
+                                      if gid in saved:
+                                          require(slate.canonical.pairing(g)==slate.canonical.pairing(saved[gid]), 'teams')
+                                      print('CV_CHECK',d,gid,g['gameStatus'])
+                                  if not preview:
+                                      require(writer.execute("SELECT clock_timestamp() - %s < interval '2 minutes' AS ok",
+                                                             (row['stamp'],)).fetchone()['ok'], 'stale')
+                                      slate.note_day(writer,d,row['stamp'],receipt,reason)
+                                      require(writer.execute(slate.READY_SQL,(d,)).fetchone()['ready'], 'schedule readback')
+                              safety.check_lease()
+                              baseline(app)
+                      if preview or mode=='results':
+                          with connect('settlement') as c:
+                              if preview: safety.read_only(c)
+                              with c.transaction():
+                                  require(c.execute('SELECT current_user AS who').fetchone()['who']=='courtvision_reconcile','role')
+                                  games=rec.read_games(c)
+                                  for d in days[:-1]:
+                                      require(c.execute('SELECT ready FROM public.nba_schedule_readiness WHERE game_date=%s',(d,)).fetchone()['ready'],'schedule')
+                                      subset=[g for g in games.values() if g['game_date']==d]
+                                      board=rec.read_scoreboard(d,rec.espn_results.fetch_scoreboard)
+                                      require(not board[1] and not board[2] and set(board[0])=={g['espn_event_id'] for g in subset},'results feed')
+                                      require(all(e['final'] for e in board[0].values()),'prior game unfinished')
+                                      safety.check_lease()
+                                      checked={}
+                                      states,failed=rec.on_day(c,d,subset,checked,not preview,row['stamp'],board)
+                                      print('CV_CHECK results',d,len(states),sorted(set(states.values())))
+                                      require(not failed and not checked[d]['issues'] and all(g['winner'] for g in subset),'unresolved result')
+                                  baseline(app)
+                                  safety.check_lease()
+                      if preview or mode=='players':
+                          with connect('players') as c:
+                              c.autocommit=True
+                              if preview: safety.read_only(c)
+                              require(c.execute("SELECT current_user AS who").fetchone()['who']=='courtvision_player_ingest','role')
+                              if not preview:
+                                  require(c.execute("SELECT count(*) AS n FROM public.nba_player_verified_days WHERE game_date >= %s AND game_date < %s",(first,today)).fetchone()['n']==len(days)-1,'prior days')
+                              ids=prepare_player_directory(pd.read_csv('nba_players_teams.csv'))['id'].tolist()
+                              safety.check_lease()
+                              report=stats.run(c,CURRENT_SEASON,ids,apply=not preview,fetch=None,limit=20)
+                              from collections import Counter
+                              print('CV_CHECK player boxes',dict(Counter(report['game_outcomes'].values())),report['coverage'])
+                              if not preview:
+                                  cov=report['coverage']
+                                  require(not cov['missing_boxes'] and not cov['unverified_days'] and cov['players_ready']>0,'coverage incomplete')
+                      safety.check_lease()
+                      baseline(app)
+                      print('CV_CHECK',mode,'finished, 151 picks intact, predictions off')
+
+          try:
+              run()
+          except Exception as exc:
+              raise SystemExit('CV_CHECK failed: '+type(exc).__name__) from None
+          PY
