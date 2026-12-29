@@ -496,7 +496,9 @@ def test_automatic_dashboard_displays_saved_pick_without_generating(monkeypatch)
     monkeypatch.setattr(prediction_dashboard, "worker_health", lambda: (True, None))
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(prediction_dashboard, "player_records", lambda *_: [{
-        "game_id": "0022601215", "status": "scheduled", "projected_minutes": 35,
+        "player_name": "Aaron Gordon", "status": "scheduled", "projected_minutes": 35,
+        "away_team_id": "1610612746", "home_team_id": "1610612754",
+        "canonical_tipoff": datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc),
         "points": 27, "rebounds": 6, "assists": 6, "pra": 39, "created_at": now,
     }])
     pick = {
@@ -512,8 +514,12 @@ def test_automatic_dashboard_displays_saved_pick_without_generating(monkeypatch)
     monkeypatch.setattr(nba_predictions, "build_pregame_predictions", forbidden)
     monkeypatch.setattr(nba_predictions, "save_prediction_snapshots", forbidden)
     at = app()
-    assert any("Game ID" in table.value and "PRA" in table.value and table.value.iloc[0]["PRA"] == 39
-               for table in at.dataframe)
+    assert not at.exception
+    assert any(h.value == "Aaron Gordon" for h in at.subheader)
+    assert any("Clippers @ Indiana Pacers" in el.value for el in at.markdown)
+    assert any("Dec 29, 2026, 7:00 PM EST" in el.value for el in at.caption)
+    assert any("PRA" in el.value and ">39.0</dd>" in el.value for el in at.markdown)
+    assert not any("Game ID" in table.value and "PRA" in table.value for table in at.dataframe)
     at.get_by_key("cv_dashboard_view").set_value("Game winners").run()
     assert not at.exception
     assert any("never reported" in msg.value for msg in at.warning)

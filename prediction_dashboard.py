@@ -113,12 +113,37 @@ def player_records(player_id, day):
         connection.read_only = True
         return connection.execute(
             """
-            SELECT p.*, g.status
+            SELECT p.player_name, p.projected_minutes, p.points, p.rebounds, p.assists, p.pra,
+                   p.created_at, g.status, g.away_team_id, g.home_team_id,
+                   g.tipoff_utc AS canonical_tipoff
             FROM public.nba_player_predictions p JOIN public.nba_games g USING (game_id)
             WHERE p.player_id=%s AND g.tipoff_utc >= %s AND p.created_at < g.tipoff_utc
             ORDER BY g.tipoff_utc LIMIT 5
             """, (player_id, boundary(day)),
         ).fetchall()
+
+
+def _projection_stats(row):
+    # Keep all five figures visible on narrow screens without horizontal scrolling.
+    values = (
+        ("MIN", "Minutes", f"{row['projected_minutes']:g}"),
+        ("PTS", "Points", f"{row['points']:.1f}"),
+        ("REB", "Rebounds", f"{row['rebounds']:.1f}"),
+        ("AST", "Assists", f"{row['assists']:.1f}"),
+        ("PRA", "Points + rebounds + assists", f"{row['pra']:.1f}"),
+    )
+    cells = "".join(
+        f'<div style="min-width:0;text-align:center">'
+        f'<dt title="{label}" style="font-size:0.72rem;opacity:0.8">{short}</dt>'
+        f'<dd style="margin:0;font-size:clamp(0.83rem,4vw,1.15rem);font-weight:600;'
+        f'font-variant-numeric:tabular-nums">{value}</dd></div>'
+        for short, label, value in values
+    )
+    return (
+        '<dl aria-label="Projected player statistics" style="display:grid;'
+        'grid-template-columns:repeat(5,minmax(0,1fr));margin:0;width:100%">'
+        + cells + '</dl>'
+    )
 
 
 def render_player(player_id):
@@ -131,11 +156,18 @@ def render_player(player_id):
         if not rows:
             st.info("No automatic pregame projection is saved for this player.")
             return
+        from nba_api.stats.static import teams
+
+        names = {str(team["id"]): team["full_name"] for team in teams.get_teams()}
+        for row in rows:
+            away = names.get(str(row["away_team_id"]), "Away team TBD")
+            home = names.get(str(row["home_team_id"]), "Home team TBD")
+            tipoff = format_eastern_datetime(row["canonical_tipoff"])
+            status = str(row["status"] or "unknown").replace("_", " ").capitalize()
+            with st.container(border=True):
+                st.subheader(row["player_name"] or "Player projection", anchor=False)
+                st.markdown(f"**{away} @ {home}**")
+                st.caption(f"Tipoff · {tipoff} · {status}")
+                st.markdown(_projection_stats(row), unsafe_allow_html=True)
+                st.caption("Recorded " + format_eastern_datetime(row["created_at"]))
         st.caption("Projections assume the player takes the court.")
-        st.dataframe(pd.DataFrame([
-            {"Game ID": r["game_id"], "Status": r["status"], "Minutes": r["projected_minutes"],
-             "Points": round(r["points"], 1), "Rebounds": round(r["rebounds"], 1),
-             "Assists": round(r["assists"], 1), "PRA": round(r["pra"], 1),
-             "Recorded (ET)": format_eastern_datetime(r["created_at"])}
-            for r in rows
-        ]), hide_index=True, alt="Saved automatic points, rebounds, assists, and PRA projections")
