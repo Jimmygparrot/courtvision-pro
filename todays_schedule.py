@@ -141,6 +141,13 @@ def cached_saved_matchups(date_key):
         rows, evidence = db.read_schedule_day(datetime.strptime(date_key, "%Y-%m-%d").date())
     except (db.HistoryUnavailable, db.psycopg.Error):
         return pd.DataFrame()
+    from nba_api.stats.static import teams
+    names = {str(t["id"]): t["full_name"] for t in teams.get_teams()}
+    rows = [
+        {**r, "away_team": names.get(str(r["away_team_id"])),
+         "home_team": names.get(str(r["home_team_id"]))}
+        for r in rows
+    ]
     frame = pd.DataFrame([
         {**row, "status": _game_status(row["status"]),
          "saved_score": f"{row['away_score']}-{row['home_score']}" if row["away_score"] is not None
