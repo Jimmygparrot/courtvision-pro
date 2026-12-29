@@ -155,7 +155,7 @@ def show_freshness(results_attrs=None):
 
 dashboard_view = st.segmented_control(
     "Analytics",
-    ["Player props", "Game winners", "Prediction history"],
+    ["Player props", "Game winners", "Handicapping", "Prediction history"],
     default="Player props",
     key="cv_dashboard_view",
     width="stretch",
@@ -164,6 +164,12 @@ dashboard_view = st.segmented_control(
 
 from automatic_predictions import enabled as automatic_predictions_enabled
 from slate_ingestion import coordinated_enabled
+
+if dashboard_view == "Handicapping":
+    from nba_handicapping import render_handicapping
+
+    render_handicapping()
+    st.stop()
 
 if dashboard_view == "Game winners" and (automatic_predictions_enabled() or coordinated_enabled()):
     from prediction_dashboard import render_winners
@@ -1823,4 +1829,3 @@ st.caption(
     "EV assumes the market percentage equals the executable price "
     "of a $1 payout contract and excludes fees."
 )
-
