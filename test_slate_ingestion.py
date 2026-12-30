@@ -33,6 +33,8 @@ def test_ingestion_prioritizes_fresh_receipts_and_retries_historical_gaps(monkey
                 return SimpleNamespace(fetchone=lambda: {"stamp": stamp})
             return SimpleNamespace(fetchall=lambda: rows[1:])
 
+    # This synthetic calendar has no games, independent of the checked-in season.
+    monkeypatch.setattr(slate, "verified_inventory", lambda *_: {})
     monkeypatch.setattr(slate, "note_day", lambda *_: pytest.fail("Dry run must not write"))
     report = slate.backfill(Connection(), older, TODAY, limit=4, refresh_recent=2,
                             nba_fetch=page, espn_fetch=espn_fetch())

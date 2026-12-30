@@ -83,7 +83,7 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
         try:
             observations = canonical.official_rows(nba_fetch(canonical.NBA_SCHEDULE_URL), season)
         except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as error:
-            if page_fetch is None:
+            if page_fetch is None and not any(r.get("nba_source") for r in before.values()):
                 raise
             result["provider_warnings"].append(f"NBA season feed unavailable ({_safe(error)})")
             season_available = False
@@ -91,9 +91,10 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
             days = recovery_days | {
                 today + timedelta(days=offset) for offset in range(-LOOKBACK_DAYS, lookahead + 1)
             }
-            observations, warnings = canonical.fallback_schedule(sorted(days), season, page_fetch)
+            observations, warnings = (canonical.fallback_schedule(sorted(days), season, page_fetch)
+                                      if page_fetch else ({}, []))
             result["provider_warnings"].extend(warnings)
-            if len(warnings) == len(days):
+            if len(warnings) == len(days) and not any(r.get("nba_source") for r in before.values()):
                 raise ValueError("No usable official NBA schedule response") from error
         try:
             observations = canonical.apply_live_snapshot(
@@ -125,9 +126,9 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
                 if rejected:
                     result["provider_warnings"].append(f"ESPN {day} rejected {len(rejected)} event(s)")
                 for event in found:
-                    previous = events.setdefault(event["id"], event)
-                    if previous["key"] != event["key"]:
-                        raise ValueError(f"ESPN event {event['id']} has conflicting teams")
+                    if event["id"] in events:
+                        raise ValueError(f"Duplicate ESPN event {event['id']}")
+                    events[event["id"]] = event
         if season_available and page_fetch is not None:
             # A successful season response can still predate schedule changes.
             # Use a copy for discovery so a provisional link cannot hide an
@@ -144,6 +145,8 @@ def refresh_canonical_schedule(path, today, apply, season, fetch=None, nba_fetch
                 result["provider_warnings"].extend(warnings)
                 records = canonical.merge_official(records.values(), daily)
 
+        if not season_available and not observations and not events:
+            raise ValueError("No usable official NBA schedule response")
         result["unscheduled"] = canonical.link_espn(records, events)
         result["mapped"] = sorted(
             game_id for game_id, row in records.items()

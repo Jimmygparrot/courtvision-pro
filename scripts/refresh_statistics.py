@@ -456,9 +456,14 @@ def run(root, apply, probe=False, out_dir=None, today=None, fetch=None,
     if apply:
         status_changed = write_status_if_changed(root, new_status)
 
-    exit_code = (
-        EXIT_ERROR if failed else EXIT_COMPLETE if complete else EXIT_INCOMPLETE
+    # Exit 10 lets the file workflow retain independently validated updates.
+    partial = apply and use_canonical and any(
+        component["updated"] and component["status"] != "error"
+        for component in (team, player, schedule)
     )
+    exit_code = EXIT_COMPLETE if complete else EXIT_INCOMPLETE
+    if failed and not partial:
+        exit_code = EXIT_ERROR
     outcome = {
         "mode": "apply" if apply else "dry-run",
         "exit_code": exit_code,

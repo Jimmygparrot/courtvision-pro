@@ -20,15 +20,37 @@ def classify(row, now):
     return row["state"]
 
 
+def inspect_history(conn):
+    # Check both ledgers independently of the newest heartbeat.
+    stuck = conn.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM public.nba_worker_runs
+            WHERE state='running' AND started_at < clock_timestamp()-interval '20 minutes'
+            UNION ALL
+            SELECT 1 FROM public.nba_prediction_runs
+            WHERE state='running' AND started_at < clock_timestamp()-interval '20 minutes'
+        ) AS stuck
+    """).fetchone()["stuck"]
+    if stuck:
+        return "stuck_run"
+    row = conn.execute(
+        "SELECT started_at,state,stages FROM public.nba_worker_runs ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    now = conn.execute("SELECT clock_timestamp() AS stamp").fetchone()["stamp"]
+    state = classify(row, now)
+    if state == "complete" and any(
+        row["stages"].get(name, {}).get("state") != "complete"
+        for name in ("ingestion", "settlement", "players", "prediction")
+    ):
+        return "incomplete"
+    return state
+
+
 def main():
     try:
         with db.connect(db.load_settings(secrets={})) as conn:
             conn.read_only = True
-            row = conn.execute(
-                "SELECT started_at,state FROM public.nba_worker_runs ORDER BY started_at DESC LIMIT 1"
-            ).fetchone()
-            now = conn.execute("SELECT clock_timestamp() AS stamp").fetchone()["stamp"]
-            state = classify(row, now)
+            state = inspect_history(conn)
     except (db.psycopg.Error, db.HistoryUnavailable):
         state = "health_unavailable"
     print(state)
